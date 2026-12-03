@@ -10,7 +10,6 @@ mod cerebro_diff;
 mod circuit_breaker;
 mod contracts;
 mod cross_chain_transfer;
-mod dca_retirement;
 mod deposit_limiter;
 mod dispatcher;
 mod driver;
