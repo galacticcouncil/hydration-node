@@ -6,7 +6,7 @@ use sp_runtime::traits::IdentifyAccount;
 /// Returns transaction extra.
 pub fn signed_extra(nonce: primitives::Index, extra_fee: Balance) -> hydradx_runtime::SignedExtra {
 	let inner: hydradx_runtime::InnerSignedExtra = (
-		frame_system::CheckNonZeroSender::new(),
+		hydradx_runtime::check_nonzero_sender::CheckNonZeroSender::new(),
 		frame_system::CheckSpecVersion::new(),
 		frame_system::CheckTxVersion::new(),
 		frame_system::CheckGenesis::new(),
