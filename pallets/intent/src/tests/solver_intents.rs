@@ -100,3 +100,110 @@ fn solver_intents_should_return_only_the_surviving_swap_when_another_expires_wit
 			assert_eq!(IntentPallet::intent_owner(valid[0].0), Some(BOB));
 		});
 }
+
+fn hdx_swap(amount_in: Balance) -> IntentInput {
+	IntentInput {
+		data: IntentDataInput::Swap(SwapParams {
+			asset_in: HDX,
+			asset_out: DOT,
+			amount_in,
+			amount_out: 100 * ONE_DOT,
+			partial: false,
+		}),
+		deadline: None,
+		on_resolved: None,
+	}
+}
+
+fn owners_of(intents: &[(IntentId, Intent)]) -> Vec<u64> {
+	intents
+		.iter()
+		.map(|(id, _)| IntentPallet::intent_owner(id).expect("owner to be stored"))
+		.collect()
+}
+
+#[test]
+fn solver_intents_should_exclude_swap_when_movable_reserve_is_one_short() {
+	ext_with(None).execute_with(|| {
+		set_movable_reserve(ALICE, HDX, 10 * ONE_HDX - 1);
+
+		assert!(IntentPallet::get_valid_intents().is_empty());
+	});
+}
+
+#[test]
+fn solver_intents_should_include_swap_when_movable_reserve_equals_its_amount() {
+	ext_with(None).execute_with(|| {
+		set_movable_reserve(ALICE, HDX, 10 * ONE_HDX);
+
+		assert_eq!(IntentPallet::get_valid_intents().len(), 1);
+	});
+}
+
+#[test]
+fn solver_intents_should_keep_other_owners_swap_when_one_reserve_is_pinned() {
+	ExtBuilder::default()
+		.with_endowed_accounts(vec![(ALICE, HDX, 100 * ONE_HDX), (BOB, HDX, 100 * ONE_HDX)])
+		.with_intents(vec![(ALICE, hdx_swap(10 * ONE_HDX)), (BOB, hdx_swap(10 * ONE_HDX))])
+		.build()
+		.execute_with(|| {
+			set_movable_reserve(ALICE, HDX, 0);
+
+			assert_eq!(owners_of(&IntentPallet::get_valid_intents()), vec![BOB]);
+		});
+}
+
+#[test]
+fn solver_intents_should_keep_swap_of_another_asset_when_owners_hdx_reserve_is_pinned() {
+	ExtBuilder::default()
+		.with_endowed_accounts(vec![(ALICE, HDX, 100 * ONE_HDX), (ALICE, DOT, 100 * ONE_DOT)])
+		.with_intents(vec![
+			(ALICE, hdx_swap(10 * ONE_HDX)),
+			(
+				ALICE,
+				IntentInput {
+					data: IntentDataInput::Swap(SwapParams {
+						asset_in: DOT,
+						asset_out: HDX,
+						amount_in: 10 * ONE_DOT,
+						amount_out: ONE_HDX,
+						partial: false,
+					}),
+					deadline: None,
+					on_resolved: None,
+				},
+			),
+		])
+		.build()
+		.execute_with(|| {
+			set_movable_reserve(ALICE, HDX, 0);
+
+			let valid = IntentPallet::get_valid_intents();
+
+			assert_eq!(valid.len(), 1);
+			assert_eq!(valid[0].1.data.asset_in(), DOT);
+		});
+}
+
+#[test]
+fn solver_intents_should_serve_older_swaps_first_when_movable_reserve_does_not_cover_all() {
+	ExtBuilder::default()
+		.with_endowed_accounts(vec![(ALICE, HDX, 100 * ONE_HDX)])
+		.with_intents(vec![
+			(ALICE, hdx_swap(7 * ONE_HDX)),
+			(ALICE, hdx_swap(5 * ONE_HDX)),
+			(ALICE, hdx_swap(3 * ONE_HDX)),
+		])
+		.build()
+		.execute_with(|| {
+			set_movable_reserve(ALICE, HDX, 10 * ONE_HDX);
+
+			let mut amounts: Vec<Balance> = IntentPallet::get_valid_intents()
+				.iter()
+				.map(|(_, intent)| intent.data.amount_in())
+				.collect();
+			amounts.sort();
+
+			assert_eq!(amounts, vec![3 * ONE_HDX, 7 * ONE_HDX]);
+		});
+}
