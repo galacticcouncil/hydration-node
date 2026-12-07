@@ -393,17 +393,20 @@ proptest! {
 mod slip_fee_level {
 	use super::*;
 	use crate::omnipool::types::{HubTradeSlipFees, SignedBalance, TradeSlipFees};
-	use sp_arithmetic::Percent;
 
 	/// The buy-side inverses round up by one unit; same allowance as `assert_buy_round_trip`.
 	const INVERSE_TOLERANCE: Balance = 5;
 
-	fn level() -> impl Strategy<Value = Percent> {
-		(0..=100u8).prop_map(Percent::from_percent)
+	fn level() -> impl Strategy<Value = u8> {
+		0..=FULL_SLIP_FEE_LEVEL
 	}
 
-	fn nonzero_level() -> impl Strategy<Value = Percent> {
-		(1..=100u8).prop_map(Percent::from_percent)
+	fn nonzero_level() -> impl Strategy<Value = u8> {
+		1..=FULL_SLIP_FEE_LEVEL
+	}
+
+	fn raised_level() -> impl Strategy<Value = u8> {
+		FULL_SLIP_FEE_LEVEL..=u8::MAX
 	}
 
 	fn cap() -> impl Strategy<Value = Permill> {
@@ -429,22 +432,16 @@ mod slip_fee_level {
 		}
 	}
 
-	fn fee_at(
-		q0: Balance,
-		prior: SignedBalance,
-		delta: SignedBalance,
-		cap: Permill,
-		level: Percent,
-	) -> Option<Balance> {
+	fn fee_at(q0: Balance, prior: SignedBalance, delta: SignedBalance, cap: Permill, level: u8) -> Option<Balance> {
 		let (q0, cap) = apply_slip_fee_level(q0, cap, level);
 		calculate_slip_fee_amount(q0, prior, delta, cap, delta.abs())
 	}
 
 	fn trade_slip(
 		in_state: &AssetReserveState<Balance>,
-		level_in: Percent,
+		level_in: u8,
 		out_state: &AssetReserveState<Balance>,
-		level_out: Percent,
+		level_out: u8,
 		cap: Permill,
 	) -> TradeSlipFees {
 		let (asset_in_hub_reserve, asset_in_max_slip_fee) = apply_slip_fee_level(in_state.hub_reserve, cap, level_in);
@@ -460,7 +457,7 @@ mod slip_fee_level {
 		}
 	}
 
-	fn hub_slip(state: &AssetReserveState<Balance>, level: Percent, cap: Permill) -> HubTradeSlipFees {
+	fn hub_slip(state: &AssetReserveState<Balance>, level: u8, cap: Permill) -> HubTradeSlipFees {
 		let (asset_hub_reserve, max_slip_fee) = apply_slip_fee_level(state.hub_reserve, cap, level);
 		HubTradeSlipFees {
 			asset_hub_reserve,
@@ -479,7 +476,7 @@ mod slip_fee_level {
 			level in level(),
 		) {
 			let (_, returned_cap) = apply_slip_fee_level(q0, cap, level);
-			if level.is_zero() {
+			if level == 0 {
 				prop_assert_eq!(apply_slip_fee_level(q0, cap, level), (q0, Permill::zero()));
 			} else {
 				prop_assert_eq!(returned_cap, cap);
@@ -494,7 +491,7 @@ mod slip_fee_level {
 		) {
 			let (reserve, _) = apply_slip_fee_level(q0, cap, level);
 			prop_assert!(reserve >= q0);
-			if level == Percent::one() {
+			if level == FULL_SLIP_FEE_LEVEL {
 				prop_assert_eq!(reserve, q0);
 			}
 		}
@@ -527,8 +524,8 @@ mod slip_fee_level {
 			cap in cap(),
 		) {
 			let delta = flow(amount, sell_side);
-			let full = fee_at(state.hub_reserve, prior, delta, cap, Percent::one());
-			let off = fee_at(state.hub_reserve, prior, delta, cap, Percent::zero());
+			let full = fee_at(state.hub_reserve, prior, delta, cap, FULL_SLIP_FEE_LEVEL);
+			let off = fee_at(state.hub_reserve, prior, delta, cap, 0);
 			prop_assert_eq!(full.is_some(), off.is_some());
 			if off.is_some() {
 				prop_assert_eq!(off, Some(0));
@@ -551,7 +548,7 @@ mod slip_fee_level {
 				calculate_sell_state_changes(&in_state, &out_state, amount, asset_fee, protocol_fee, Permill::zero(), Some(&slip))
 			};
 			let lowered = sell(level_in, level_out);
-			if let Some(full) = sell(Percent::one(), Percent::one()) {
+			if let Some(full) = sell(FULL_SLIP_FEE_LEVEL, FULL_SLIP_FEE_LEVEL) {
 				prop_assert!(lowered.is_some());
 				prop_assert!(*lowered.unwrap().asset_out.delta_reserve >= *full.asset_out.delta_reserve);
 			}
@@ -573,7 +570,7 @@ mod slip_fee_level {
 				calculate_buy_state_changes(&in_state, &out_state, amount, asset_fee, protocol_fee, Permill::zero(), Some(&slip))
 			};
 			let lowered = buy(level_in, level_out);
-			if let Some(full) = buy(Percent::one(), Percent::one()) {
+			if let Some(full) = buy(FULL_SLIP_FEE_LEVEL, FULL_SLIP_FEE_LEVEL) {
 				prop_assert!(lowered.is_some());
 				prop_assert!(*lowered.unwrap().asset_in.delta_reserve <= *full.asset_in.delta_reserve + INVERSE_TOLERANCE);
 			}
@@ -589,7 +586,7 @@ mod slip_fee_level {
 		) {
 			let sell = |level| calculate_sell_hub_state_changes(&out_state, amount, asset_fee, Some(&hub_slip(&out_state, level, cap)));
 			let lowered = sell(level);
-			if let Some(full) = sell(Percent::one()) {
+			if let Some(full) = sell(FULL_SLIP_FEE_LEVEL) {
 				prop_assert!(lowered.is_some());
 				prop_assert!(*lowered.unwrap().asset.delta_reserve >= *full.asset.delta_reserve);
 			}
@@ -605,9 +602,80 @@ mod slip_fee_level {
 		) {
 			let buy = |level| calculate_buy_for_hub_asset_state_changes(&out_state, amount, asset_fee, Some(&hub_slip(&out_state, level, cap)));
 			let lowered = buy(level);
-			if let Some(full) = buy(Percent::one()) {
+			if let Some(full) = buy(FULL_SLIP_FEE_LEVEL) {
 				prop_assert!(lowered.is_some());
 				prop_assert!(*lowered.unwrap().asset.delta_hub_reserve <= *full.asset.delta_hub_reserve + INVERSE_TOLERANCE);
+			}
+		}
+
+		#[test]
+		fn apply_slip_fee_level_should_never_grow_reserve_when_level_is_raised(
+			q0 in any::<u128>(),
+			cap in cap(),
+			level in raised_level(),
+		) {
+			let (reserve, returned_cap) = apply_slip_fee_level(q0, cap, level);
+			prop_assert!(reserve <= q0);
+			prop_assert_eq!(returned_cap, cap);
+		}
+
+		#[test]
+		fn calculate_slip_fee_amount_should_not_shrink_when_level_is_raised(
+			state in asset_state(),
+			amount in trade_amount(),
+			prior in prior_delta(),
+			sell_side in any::<bool>(),
+			cap in cap(),
+			a in raised_level(),
+			b in raised_level(),
+		) {
+			let (low, high) = if a <= b { (a, b) } else { (b, a) };
+			let delta = flow(amount, sell_side);
+			// A raised level can make the fee infeasible; a lower one then stays feasible or cheaper.
+			if let Some(fee_high) = fee_at(state.hub_reserve, prior, delta, cap, high) {
+				let fee_low = fee_at(state.hub_reserve, prior, delta, cap, low);
+				prop_assert!(fee_low.is_some());
+				prop_assert!(fee_low.unwrap() <= fee_high, "{:?} > {}", fee_low, fee_high);
+			}
+		}
+
+		#[test]
+		fn calculate_sell_state_changes_should_not_increase_amount_out_when_levels_are_raised(
+			in_state in asset_state(),
+			out_state in asset_state(),
+			amount in trade_amount(),
+			asset_fee in fee(),
+			protocol_fee in fee(),
+			cap in cap(),
+			level_in in raised_level(),
+			level_out in raised_level(),
+		) {
+			let sell = |level_in, level_out| {
+				let slip = trade_slip(&in_state, level_in, &out_state, level_out, cap);
+				calculate_sell_state_changes(&in_state, &out_state, amount, asset_fee, protocol_fee, Permill::zero(), Some(&slip))
+			};
+			if let (Some(full), Some(raised)) = (sell(FULL_SLIP_FEE_LEVEL, FULL_SLIP_FEE_LEVEL), sell(level_in, level_out)) {
+				prop_assert!(*raised.asset_out.delta_reserve <= *full.asset_out.delta_reserve);
+			}
+		}
+
+		#[test]
+		fn calculate_buy_state_changes_should_not_decrease_amount_in_when_levels_are_raised(
+			in_state in asset_state(),
+			out_state in asset_state(),
+			amount in trade_amount(),
+			asset_fee in fee(),
+			protocol_fee in fee(),
+			cap in cap(),
+			level_in in raised_level(),
+			level_out in raised_level(),
+		) {
+			let buy = |level_in, level_out| {
+				let slip = trade_slip(&in_state, level_in, &out_state, level_out, cap);
+				calculate_buy_state_changes(&in_state, &out_state, amount, asset_fee, protocol_fee, Permill::zero(), Some(&slip))
+			};
+			if let (Some(full), Some(raised)) = (buy(FULL_SLIP_FEE_LEVEL, FULL_SLIP_FEE_LEVEL), buy(level_in, level_out)) {
+				prop_assert!(*raised.asset_in.delta_reserve + INVERSE_TOLERANCE >= *full.asset_in.delta_reserve);
 			}
 		}
 	}

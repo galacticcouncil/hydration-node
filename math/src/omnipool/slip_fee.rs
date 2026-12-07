@@ -4,22 +4,31 @@ use crate::MathError::Overflow;
 use crate::{to_balance, to_u256};
 use num_traits::One;
 use primitive_types::U256;
-use sp_arithmetic::{Percent, Permill};
+use sp_arithmetic::Permill;
 
 const PERMILL_SCALE: u128 = 1_000_000;
 
-/// Block-start hub reserve and cap to use for one side of a trade at the given slip fee level.
+/// Slip fee level, in percent, that charges the full fee.
+pub const FULL_SLIP_FEE_LEVEL: u8 = 100;
+
+/// Block-start hub reserve and cap to use for one side of a trade at the given slip fee level,
+/// in percent of the full fee.
 ///
-/// A level below 100% treats the asset as deeper (`floor(q0 * 100 / level)`), which lowers the
-/// rate without touching the formulas. The reserve never shrinks, so no new failure path opens.
-pub fn apply_slip_fee_level(q0: Balance, max_slip_fee: Permill, level: Percent) -> (Balance, Permill) {
-	if level.is_zero() {
+/// The level scales the reserve to `floor(q0 * 100 / level)`: below 100 the asset is treated as
+/// deeper and the rate drops, above 100 as shallower and the rate rises, without touching the
+/// formulas. Net outflow reaching the reserve makes the fee infeasible (`None`), so a level above
+/// 100 lowers that limit along with the reserve.
+pub fn apply_slip_fee_level(q0: Balance, max_slip_fee: Permill, level: u8) -> (Balance, Permill) {
+	if level == 0 {
 		// Scaling cannot express "off": a zero cap makes the fee zero, forward and inverse.
-		// Must stay in front of the division, which panics on 0%.
-		(q0, Permill::zero())
-	} else {
-		(level.saturating_reciprocal_mul_floor(q0), max_slip_fee)
+		return (q0, Permill::zero());
 	}
+	let scaled = U256::from(q0)
+		.saturating_mul(U256::from(FULL_SLIP_FEE_LEVEL))
+		.checked_div(U256::from(level))
+		.and_then(|v| Balance::try_from(v).ok())
+		.unwrap_or(Balance::MAX);
+	(scaled, max_slip_fee)
 }
 
 /// Calculate the slip fee *amount* at full U256 precision, avoiding Permill truncation.

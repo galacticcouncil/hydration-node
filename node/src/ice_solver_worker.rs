@@ -510,10 +510,7 @@ mod tests {
 		let mut snapshot = snapshot_with_assets(&[5, 15]);
 		let key = level_key(15);
 		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| 50u8.encode()));
-		assert_eq!(
-			snapshot.slip_fee_levels,
-			BTreeMap::from([(15, sp_runtime::Percent::from_percent(50))])
-		);
+		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(15, 50)]));
 	}
 
 	#[test]
@@ -524,11 +521,11 @@ mod tests {
 	}
 
 	#[test]
-	fn fill_slip_fee_levels_should_skip_asset_when_value_is_above_one_hundred_percent() {
+	fn fill_slip_fee_levels_should_read_level_when_value_is_above_full() {
 		let mut snapshot = snapshot_with_assets(&[5, 15]);
 		let key = level_key(15);
-		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| 101u8.encode()));
-		assert!(snapshot.slip_fee_levels.is_empty());
+		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| 255u8.encode()));
+		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(15, 255)]));
 	}
 
 	#[test]

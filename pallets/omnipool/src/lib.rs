@@ -90,8 +90,8 @@ use frame_support::PalletId;
 use frame_support::{ensure, transactional};
 use frame_system::{ensure_signed, pallet_prelude::OriginFor};
 use hydra_dx_math::ema::EmaPrice;
-use hydra_dx_math::omnipool::apply_slip_fee_level;
 use hydra_dx_math::omnipool::types::{AssetStateChange, BalanceUpdate, HubTradeSlipFees, SignedBalance, TradeSlipFees};
+use hydra_dx_math::omnipool::{apply_slip_fee_level, FULL_SLIP_FEE_LEVEL};
 use hydradx_traits::fee::GetDynamicFee;
 use hydradx_traits::registry::Inspect as RegistryInspect;
 use orml_traits::MultiCurrency;
@@ -100,7 +100,7 @@ use primitive_types::U256;
 use scale_info::TypeInfo;
 use sp_runtime::traits::{AccountIdConversion, AtLeast32BitUnsigned, One};
 use sp_runtime::traits::{CheckedAdd, CheckedSub, Zero};
-use sp_runtime::{ArithmeticError, DispatchError, FixedPointNumber, FixedU128, Percent, Permill};
+use sp_runtime::{ArithmeticError, DispatchError, FixedPointNumber, FixedU128, Permill};
 use sp_std::prelude::*;
 
 #[cfg(test)]
@@ -284,15 +284,14 @@ pub mod pallet {
 	pub type SlipFeeDelta<T: Config> = StorageMap<_, Blake2_128Concat, T::AssetId, SignedBalance, ValueQuery>;
 
 	#[pallet::type_value]
-	pub fn DefaultSlipFeeLevel() -> Percent {
-		Percent::one()
+	pub fn DefaultSlipFeeLevel() -> u8 {
+		FULL_SLIP_FEE_LEVEL
 	}
 
-	/// Share of the full slip fee charged on an asset: 100% = full, 0% = off.
-	/// Only non-default levels are stored. `Percent::default()` is 0%, hence the explicit default.
+	/// Slip fee charged on an asset, in percent of the full fee: 100 = full, 0 = off, above 100 = raised.
+	/// Only non-default levels are stored. `u8::default()` is 0, hence the explicit default.
 	#[pallet::storage]
-	pub type SlipFeeLevel<T: Config> =
-		StorageMap<_, Blake2_128Concat, T::AssetId, Percent, ValueQuery, DefaultSlipFeeLevel>;
+	pub type SlipFeeLevel<T: Config> = StorageMap<_, Blake2_128Concat, T::AssetId, u8, ValueQuery, DefaultSlipFeeLevel>;
 
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(crate) fn deposit_event)]
@@ -400,7 +399,7 @@ pub mod pallet {
 		SlipFeeSet { slip_fee: Option<SlipFeeConfig> },
 
 		/// Slip fee level of an asset was updated.
-		AssetSlipFeeLevelSet { asset_id: T::AssetId, level: Percent },
+		AssetSlipFeeLevelSet { asset_id: T::AssetId, level: u8 },
 	}
 
 	#[pallet::error]
@@ -1642,25 +1641,27 @@ pub mod pallet {
 
 		/// Set the slip fee level of a single asset.
 		///
-		/// The level is the share of the full slip fee charged on the asset: `100%` is the full fee,
-		/// `0%` switches the slip fee off for the asset. It has no effect while the global slip fee
-		/// is disabled.
+		/// The level is the slip fee charged on the asset, in percent of the full fee: `100` is the
+		/// full fee, `0` switches it off, values above `100` raise it, still capped by the global
+		/// `max_slip_fee`. A level above `100` also limits the asset's net hub asset outflow per block
+		/// to `100 / level` of its hub reserve: trades reaching it fail. It has no effect while the
+		/// global slip fee is disabled.
 		///
 		/// Parameters:
 		/// - `origin`: Must be `T::UpdateTradabilityOrigin`
 		/// - `asset_id`: Omnipool asset to update
-		/// - `level`: New level
+		/// - `level`: New level, in percent of the full fee
 		///
 		/// Emits `AssetSlipFeeLevelSet` event when successful.
 		///
 		#[pallet::call_index(18)]
 		#[pallet::weight(<T as Config>::WeightInfo::set_asset_slip_fee_level())]
-		pub fn set_asset_slip_fee_level(origin: OriginFor<T>, asset_id: T::AssetId, level: Percent) -> DispatchResult {
+		pub fn set_asset_slip_fee_level(origin: OriginFor<T>, asset_id: T::AssetId, level: u8) -> DispatchResult {
 			T::UpdateTradabilityOrigin::ensure_origin(origin)?;
 
 			ensure!(Assets::<T>::contains_key(asset_id), Error::<T>::AssetNotFound);
 
-			if level == Percent::one() {
+			if level == FULL_SLIP_FEE_LEVEL {
 				SlipFeeLevel::<T>::remove(asset_id);
 			} else {
 				SlipFeeLevel::<T>::insert(asset_id, level);

@@ -9,7 +9,7 @@ use frame_support::{
 	assert_ok,
 	sp_runtime::{
 		traits::{One, SaturatedConversion, Zero},
-		FixedU128, Percent, Permill,
+		FixedU128, Permill,
 	},
 	traits::{OnFinalize, OnInitialize},
 };
@@ -96,7 +96,7 @@ fn enable_slip_fee(assets: [AssetId; 2]) -> DispatchResult {
 		}),
 	)?;
 	for asset_id in assets {
-		Omnipool::set_asset_slip_fee_level(RawOrigin::Root.into(), asset_id, Percent::from_percent(50))?;
+		Omnipool::set_asset_slip_fee_level(RawOrigin::Root.into(), asset_id, 50)?;
 	}
 	Ok(())
 }
@@ -456,9 +456,9 @@ runtime_benchmarks! {
 
 	set_asset_slip_fee_level {
 		init()?;
-	}: { Omnipool::set_asset_slip_fee_level(RawOrigin::Root.into(), DAI, Percent::from_percent(50))? }
+	}: { Omnipool::set_asset_slip_fee_level(RawOrigin::Root.into(), DAI, 50)? }
 	verify {
-		assert_eq!(pallet_omnipool::SlipFeeLevel::<Runtime>::get(DAI), Percent::from_percent(50));
+		assert_eq!(pallet_omnipool::SlipFeeLevel::<Runtime>::get(DAI), 50);
 	}
 
 	withdraw_protocol_liquidity {
