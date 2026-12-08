@@ -2,7 +2,6 @@ use super::*;
 use crate::types::SlipFeeConfig;
 use crate::FixedU128;
 use proptest::prelude::*;
-use sp_runtime::Percent;
 
 pub const ONE: Balance = 1_000_000_000_000;
 
@@ -38,15 +37,17 @@ fn max_slip_fee() -> impl Strategy<Value = Permill> {
 }
 
 /// One level per pool asset: HDX, DAI and the four tokens. Half the cases keep every asset at
-/// the default, which independent draws would practically never produce.
-fn slip_fee_levels() -> impl Strategy<Value = [Percent; 6]> {
+/// the default, which independent draws would practically never produce; the rest is split
+/// between lowered and raised levels.
+fn slip_fee_levels() -> impl Strategy<Value = [u8; 6]> {
 	prop_oneof![
-		Just([Percent::one(); 6]),
-		prop::array::uniform6((0..=100u8).prop_map(Percent::from_percent)),
+		2 => Just([100u8; 6]),
+		1 => prop::array::uniform6(0..=100u8),
+		1 => prop::array::uniform6(100..=u8::MAX),
 	]
 }
 
-fn set_slip_fee_levels(levels: [Percent; 6]) {
+fn set_slip_fee_levels(levels: [u8; 6]) {
 	for (asset_id, level) in [HDX, DAI, 100, 200, 300, 400].into_iter().zip(levels) {
 		SlipFeeLevel::<Test>::insert(asset_id, level);
 	}

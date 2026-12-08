@@ -4294,7 +4294,6 @@ fn calculate_buy_should_round_trip_when_max_slip_fee_is_99_percent() {
 mod slip_fee_level {
 	use super::*;
 	use crate::omnipool::apply_slip_fee_level;
-	use sp_arithmetic::Percent;
 
 	const Q0: Balance = 1_000_000 * UNIT;
 	const FLOW: Balance = 30_000 * UNIT;
@@ -4312,10 +4311,6 @@ mod slip_fee_level {
 		(0, 1_000_000_000_000_000_000, 0, 0),
 	];
 
-	fn pct(p: u8) -> Percent {
-		Percent::from_percent(p)
-	}
-
 	fn pool(hub_reserve: Balance) -> AssetReserveState<Balance> {
 		AssetReserveState {
 			reserve: hub_reserve,
@@ -4332,10 +4327,9 @@ mod slip_fee_level {
 		level_out: u8,
 		cap: Permill,
 	) -> TradeSlipFees {
-		let (asset_in_hub_reserve, asset_in_max_slip_fee) =
-			apply_slip_fee_level(in_state.hub_reserve, cap, pct(level_in));
+		let (asset_in_hub_reserve, asset_in_max_slip_fee) = apply_slip_fee_level(in_state.hub_reserve, cap, level_in);
 		let (asset_out_hub_reserve, asset_out_max_slip_fee) =
-			apply_slip_fee_level(out_state.hub_reserve, cap, pct(level_out));
+			apply_slip_fee_level(out_state.hub_reserve, cap, level_out);
 		TradeSlipFees {
 			asset_in_hub_reserve,
 			asset_in_delta: SignedBalance::zero(),
@@ -4367,7 +4361,7 @@ mod slip_fee_level {
 		for (level, reserve, _, _) in LEVELS {
 			let expected_cap = if level == 0 { Permill::zero() } else { CAP };
 			assert_eq!(
-				apply_slip_fee_level(Q0, CAP, pct(level)),
+				apply_slip_fee_level(Q0, CAP, level),
 				(reserve, expected_cap),
 				"level {level}"
 			);
@@ -4377,7 +4371,7 @@ mod slip_fee_level {
 	#[test]
 	fn sell_side_slip_fee_should_reflect_level_when_flow_is_fixed() {
 		for (level, _, sell_fee, _) in LEVELS {
-			let (q0, cap) = apply_slip_fee_level(Q0, CAP, pct(level));
+			let (q0, cap) = apply_slip_fee_level(Q0, CAP, level);
 			let fee = calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Negative(FLOW), cap, FLOW);
 			assert_eq!(fee, Some(sell_fee), "level {level}");
 		}
@@ -4386,7 +4380,7 @@ mod slip_fee_level {
 	#[test]
 	fn buy_side_slip_fee_should_reflect_level_when_flow_is_fixed() {
 		for (level, _, _, buy_fee) in LEVELS {
-			let (q0, cap) = apply_slip_fee_level(Q0, CAP, pct(level));
+			let (q0, cap) = apply_slip_fee_level(Q0, CAP, level);
 			let fee = calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Positive(FLOW), cap, FLOW);
 			assert_eq!(fee, Some(buy_fee), "level {level}");
 		}
@@ -4394,30 +4388,30 @@ mod slip_fee_level {
 
 	#[test]
 	fn apply_slip_fee_level_should_return_zero_cap_when_level_is_zero() {
-		assert_eq!(apply_slip_fee_level(Q0, CAP, pct(0)), (Q0, Permill::zero()));
+		assert_eq!(apply_slip_fee_level(Q0, CAP, 0), (Q0, Permill::zero()));
 	}
 
 	#[test]
 	fn apply_slip_fee_level_should_return_inputs_unchanged_when_level_is_full() {
-		assert_eq!(apply_slip_fee_level(Q0 + 7, CAP, pct(100)), (Q0 + 7, CAP));
+		assert_eq!(apply_slip_fee_level(Q0 + 7, CAP, 100), (Q0 + 7, CAP));
 	}
 
 	#[test]
 	fn apply_slip_fee_level_should_round_down_when_reserve_is_not_divisible_by_level() {
-		assert_eq!(apply_slip_fee_level(1_000, CAP, pct(33)), (3_030, CAP));
-		assert_eq!(apply_slip_fee_level(1, CAP, pct(99)), (1, CAP));
-		assert_eq!(apply_slip_fee_level(0, CAP, pct(50)), (0, CAP));
+		assert_eq!(apply_slip_fee_level(1_000, CAP, 33), (3_030, CAP));
+		assert_eq!(apply_slip_fee_level(1, CAP, 99), (1, CAP));
+		assert_eq!(apply_slip_fee_level(0, CAP, 50), (0, CAP));
 	}
 
 	#[test]
 	fn apply_slip_fee_level_should_saturate_when_reserve_is_near_max() {
-		assert_eq!(apply_slip_fee_level(u128::MAX, CAP, pct(1)), (u128::MAX, CAP));
-		assert_eq!(apply_slip_fee_level(u128::MAX, CAP, pct(99)), (u128::MAX, CAP));
+		assert_eq!(apply_slip_fee_level(u128::MAX, CAP, 1), (u128::MAX, CAP));
+		assert_eq!(apply_slip_fee_level(u128::MAX, CAP, 99), (u128::MAX, CAP));
 	}
 
 	#[test]
 	fn calculate_slip_fee_amount_should_return_zero_when_scaled_reserve_is_zero() {
-		let (q0, cap) = apply_slip_fee_level(0, CAP, pct(50));
+		let (q0, cap) = apply_slip_fee_level(0, CAP, 50);
 		let fee = calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Negative(FLOW), cap, FLOW);
 		assert_eq!(fee, Some(0));
 	}
@@ -4427,7 +4421,7 @@ mod slip_fee_level {
 		let (in_state, out_state) = (pool(Q0), pool(Q0));
 		let mut slip = trade_slip(&in_state, 100, &out_state, 100, CAP);
 		// Buy side gets a positive flow on top of a reserve saturated by the level.
-		slip.asset_out_hub_reserve = apply_slip_fee_level(u128::MAX, CAP, pct(1)).0;
+		slip.asset_out_hub_reserve = apply_slip_fee_level(u128::MAX, CAP, 1).0;
 		let changes = calculate_sell_state_changes(
 			&in_state,
 			&out_state,
@@ -4444,7 +4438,7 @@ mod slip_fee_level {
 	fn calculate_slip_fee_amount_should_not_cap_at_half_level_when_capped_at_full_level() {
 		let cap = Permill::from_percent(3);
 		let fee_at = |level| {
-			let (q0, cap) = apply_slip_fee_level(Q0, cap, pct(level));
+			let (q0, cap) = apply_slip_fee_level(Q0, cap, level);
 			calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Negative(FLOW), cap, FLOW).unwrap()
 		};
 		assert_eq!(fee_at(100), cap.mul_floor(FLOW));
@@ -4455,7 +4449,7 @@ mod slip_fee_level {
 	fn calculate_slip_fee_amount_should_bind_exactly_at_boundary_predicate_when_level_is_half() {
 		// Same construction as the full-level boundary test: the scaled reserve 990_000 plus a
 		// flow of 10_000 gives denom 1_000_000, exactly on the 1% cap.
-		let (q0, cap) = apply_slip_fee_level(495_000, Permill::from_percent(1), pct(50));
+		let (q0, cap) = apply_slip_fee_level(495_000, Permill::from_percent(1), 50);
 		assert_eq!(q0, 990_000);
 		let base = 1_000_000 * UNIT;
 		let fee = calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Positive(10_000), cap, base);
@@ -4465,14 +4459,14 @@ mod slip_fee_level {
 
 	#[test]
 	fn calculate_slip_fee_amount_should_return_zero_when_global_cap_is_zero_and_level_is_half() {
-		let (q0, cap) = apply_slip_fee_level(Q0, Permill::zero(), pct(50));
+		let (q0, cap) = apply_slip_fee_level(Q0, Permill::zero(), 50);
 		let fee = calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Negative(FLOW), cap, FLOW);
 		assert_eq!(fee, Some(0));
 	}
 
 	#[test]
 	fn calculate_slip_fee_amount_should_return_zero_when_net_flow_is_zero_and_level_is_half() {
-		let (q0, cap) = apply_slip_fee_level(Q0, CAP, pct(50));
+		let (q0, cap) = apply_slip_fee_level(Q0, CAP, 50);
 		let fee = calculate_slip_fee_amount(
 			q0,
 			SignedBalance::Positive(FLOW),
@@ -4485,7 +4479,7 @@ mod slip_fee_level {
 
 	#[test]
 	fn calculate_slip_fee_amount_should_charge_remaining_flow_when_trade_crosses_opposing_flow_at_half_level() {
-		let (q0, cap) = apply_slip_fee_level(Q0, CAP, pct(50));
+		let (q0, cap) = apply_slip_fee_level(Q0, CAP, 50);
 		let fee = calculate_slip_fee_amount(
 			q0,
 			SignedBalance::Positive(10_000 * UNIT),
@@ -4498,7 +4492,7 @@ mod slip_fee_level {
 
 	#[test]
 	fn calculate_slip_fee_amount_should_charge_accumulated_flow_when_prior_flow_has_same_direction_at_half_level() {
-		let (q0, cap) = apply_slip_fee_level(Q0, CAP, pct(50));
+		let (q0, cap) = apply_slip_fee_level(Q0, CAP, 50);
 		let fee = calculate_slip_fee_amount(
 			q0,
 			SignedBalance::Negative(10_000 * UNIT),
@@ -4686,5 +4680,163 @@ mod slip_fee_level {
 	#[test]
 	fn calculate_buy_should_round_trip_when_both_levels_are_ninety_nine_percent() {
 		assert_buy_round_trip_at(99, 99);
+	}
+
+	/// Same columns and inputs as `LEVELS`, for levels above the full fee. Computed from the
+	/// formula in integer arithmetic, not from the code.
+	const LEVELS_ABOVE_FULL: [(u8, Balance, Balance, Balance); 4] = [
+		(101, 990_099_009_900_990_099, 937_403_320_614_623, 882_267_300_786_178),
+		(
+			150,
+			666_666_666_666_666_666,
+			1_413_612_565_445_026,
+			1_291_866_028_708_133,
+		),
+		(
+			200,
+			500_000_000_000_000_000,
+			1_914_893_617_021_276,
+			1_698_113_207_547_169,
+		),
+		(
+			255,
+			392_156_862_745_098_039,
+			2_485_110_990_795_885,
+			2_131_908_964_235_949,
+		),
+	];
+
+	#[test]
+	fn apply_slip_fee_level_should_shrink_reserve_when_level_is_above_full() {
+		for (level, reserve, _, _) in LEVELS_ABOVE_FULL {
+			assert_eq!(apply_slip_fee_level(Q0, CAP, level), (reserve, CAP), "level {level}");
+		}
+	}
+
+	#[test]
+	fn sell_side_slip_fee_should_reflect_level_when_level_is_above_full() {
+		for (level, _, sell_fee, _) in LEVELS_ABOVE_FULL {
+			let (q0, cap) = apply_slip_fee_level(Q0, CAP, level);
+			let fee = calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Negative(FLOW), cap, FLOW);
+			assert_eq!(fee, Some(sell_fee), "level {level}");
+		}
+	}
+
+	#[test]
+	fn buy_side_slip_fee_should_reflect_level_when_level_is_above_full() {
+		for (level, _, _, buy_fee) in LEVELS_ABOVE_FULL {
+			let (q0, cap) = apply_slip_fee_level(Q0, CAP, level);
+			let fee = calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Positive(FLOW), cap, FLOW);
+			assert_eq!(fee, Some(buy_fee), "level {level}");
+		}
+	}
+
+	#[test]
+	fn apply_slip_fee_level_should_round_down_when_level_is_above_full() {
+		assert_eq!(apply_slip_fee_level(1_000, CAP, 255), (392, CAP));
+		assert_eq!(apply_slip_fee_level(2, CAP, 255), (0, CAP));
+		assert_eq!(apply_slip_fee_level(u128::MAX, CAP, 255), (u128::MAX / 255 * 100, CAP));
+	}
+
+	#[test]
+	fn calculate_sell_state_changes_should_decrease_amount_out_when_asset_in_level_rises() {
+		let outs: Vec<Balance> = [100, 101, 150, 200, 255]
+			.iter()
+			.map(|l| sell_amount_out(*l, 100))
+			.collect();
+		assert!(outs.windows(2).all(|w| w[0] > w[1]), "{outs:?}");
+	}
+
+	#[test]
+	fn calculate_sell_state_changes_should_decrease_amount_out_when_asset_out_level_rises() {
+		let outs: Vec<Balance> = [100, 101, 150, 200, 255]
+			.iter()
+			.map(|l| sell_amount_out(100, *l))
+			.collect();
+		assert!(outs.windows(2).all(|w| w[0] > w[1]), "{outs:?}");
+	}
+
+	#[test]
+	fn calculate_slip_fee_amount_should_charge_cap_when_raised_level_pushes_rate_over_cap() {
+		// 300k out of a reserve the level shrinks to 392k is a rate of 3.25, over the 90% cap.
+		// At the full level the same flow is at 0.43 and pays 12_857_142_857_142_857.
+		let (q0, cap) = apply_slip_fee_level(Q0, Permill::from_percent(90), 255);
+		let fee = calculate_slip_fee_amount(
+			q0,
+			SignedBalance::Negative(270_000 * UNIT),
+			SignedBalance::Negative(FLOW),
+			cap,
+			FLOW,
+		);
+		assert_eq!(fee, Some(27_000_000_000_000_000));
+	}
+
+	#[test]
+	fn calculate_slip_fee_amount_should_return_none_when_outflow_reaches_shrunk_reserve() {
+		let (q0, cap) = apply_slip_fee_level(Q0, CAP, 255);
+		let exactly = calculate_slip_fee_amount(q0, SignedBalance::zero(), SignedBalance::Negative(q0), cap, q0);
+		let beyond = calculate_slip_fee_amount(
+			q0,
+			SignedBalance::Negative(380_000 * UNIT),
+			SignedBalance::Negative(FLOW),
+			cap,
+			FLOW,
+		);
+		assert_eq!((q0, exactly, beyond), (392_156_862_745_098_039, None, None));
+	}
+
+	#[test]
+	fn calculate_sell_state_changes_should_return_none_when_outflow_reaches_shrunk_reserve() {
+		// The sale takes 400k out of the pool; the level leaves 392k of the reserve.
+		let (in_state, out_state) = (pool(Q0), pool(Q0));
+		let sell = |level| {
+			let slip = trade_slip(&in_state, level, &out_state, 100, CAP);
+			calculate_sell_state_changes(
+				&in_state,
+				&out_state,
+				Q0 * 2 / 3,
+				Permill::zero(),
+				Permill::zero(),
+				Permill::zero(),
+				Some(&slip),
+			)
+		};
+		assert!(sell(100).is_some());
+		assert_eq!(sell(255), None);
+	}
+
+	#[test]
+	fn calculate_buy_state_changes_should_return_none_when_prior_outflow_reaches_shrunk_reserve() {
+		let (in_state, out_state) = (pool(Q0), pool(Q0));
+		let buy = |level| {
+			let mut slip = trade_slip(&in_state, level, &out_state, 100, CAP);
+			slip.asset_in_delta = SignedBalance::Negative(392_157 * UNIT);
+			calculate_buy_state_changes(
+				&in_state,
+				&out_state,
+				FLOW,
+				Permill::zero(),
+				Permill::zero(),
+				Permill::zero(),
+				Some(&slip),
+			)
+		};
+		assert!(buy(100).is_some());
+		assert_eq!(buy(255), None);
+	}
+
+	#[test]
+	fn calculate_buy_should_round_trip_when_asset_in_level_is_above_full() {
+		assert_buy_round_trip_at(255, 100);
+	}
+
+	#[test]
+	fn calculate_buy_should_round_trip_when_asset_out_level_is_above_full() {
+		assert_buy_round_trip_at(100, 255);
+	}
+
+	#[test]
+	fn calculate_buy_should_round_trip_when_both_levels_are_above_full() {
+		assert_buy_round_trip_at(255, 255);
 	}
 }
