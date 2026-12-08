@@ -5,16 +5,12 @@ use frame_support::traits::Hooks;
 use frame_support::{assert_noop, assert_ok};
 use hydra_dx_math::omnipool::types::{HubTradeSlipFees, SignedBalance, TradeSlipFees};
 use hydradx_traits::router::{PoolType, TradeExecution};
-use sp_runtime::{DispatchError, Percent, Permill};
+use sp_runtime::{DispatchError, Permill};
 
 const TOKEN: AssetId = 100;
 const SELL_AMOUNT: Balance = 50 * ONE;
 const BUY_AMOUNT: Balance = 10 * ONE;
 const HUB_ASSET_FEE: Permill = Permill::from_parts(2_500);
-
-fn pct(level: u8) -> Percent {
-	Percent::from_percent(level)
-}
 
 /// Same pool as the scenarios in `slip_fee.rs`: HDX, DAI and token 100 at 0.65.
 fn ext(asset_fee: Permill) -> sp_io::TestExternalities {
@@ -43,7 +39,7 @@ fn set_level(asset_id: AssetId, level: u8) {
 	assert_ok!(Omnipool::set_asset_slip_fee_level(
 		RuntimeOrigin::root(),
 		asset_id,
-		pct(level)
+		level
 	));
 }
 
@@ -306,7 +302,7 @@ fn assert_improves_as_level_falls(pinned: &[(u8, u8, Balance, Balance)], is_sell
 fn set_asset_slip_fee_level_should_store_level_when_level_is_zero() {
 	ext(Permill::zero()).execute_with(|| {
 		set_level(TOKEN, 0);
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), pct(0));
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 0);
 		assert!(SlipFeeLevel::<Test>::contains_key(TOKEN));
 	});
 }
@@ -317,7 +313,7 @@ fn set_asset_slip_fee_level_should_remove_entry_when_level_is_full() {
 		set_level(TOKEN, 50);
 		set_level(TOKEN, 100);
 		assert!(!SlipFeeLevel::<Test>::contains_key(TOKEN));
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), pct(100));
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 100);
 	});
 }
 
@@ -327,7 +323,7 @@ fn set_asset_slip_fee_level_should_emit_event_with_level() {
 		set_level(TOKEN, 33);
 		expect_last_events(vec![Event::AssetSlipFeeLevelSet {
 			asset_id: TOKEN,
-			level: pct(33),
+			level: 33,
 		}
 		.into()]);
 	});
@@ -337,7 +333,7 @@ fn set_asset_slip_fee_level_should_emit_event_with_level() {
 fn set_asset_slip_fee_level_should_fail_when_asset_is_not_in_pool() {
 	ext(Permill::zero()).execute_with(|| {
 		assert_noop!(
-			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::root(), 1_234, pct(50)),
+			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::root(), 1_234, 50),
 			Error::<Test>::AssetNotFound
 		);
 	});
@@ -347,7 +343,7 @@ fn set_asset_slip_fee_level_should_fail_when_asset_is_not_in_pool() {
 fn set_asset_slip_fee_level_should_fail_when_asset_is_hub_asset() {
 	ext(Permill::zero()).execute_with(|| {
 		assert_noop!(
-			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::root(), LRNA, pct(50)),
+			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::root(), LRNA, 50),
 			Error::<Test>::AssetNotFound
 		);
 	});
@@ -357,22 +353,46 @@ fn set_asset_slip_fee_level_should_fail_when_asset_is_hub_asset() {
 fn set_asset_slip_fee_level_should_fail_when_origin_is_not_authority() {
 	ext(Permill::zero()).execute_with(|| {
 		assert_noop!(
-			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::signed(LP1), TOKEN, pct(50)),
+			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::signed(LP1), TOKEN, 50),
 			DispatchError::BadOrigin
 		);
 	});
 }
 
 #[test]
-fn set_asset_slip_fee_level_call_should_fail_to_decode_when_level_is_above_one_hundred_percent() {
+fn set_asset_slip_fee_level_should_store_level_when_level_is_above_full() {
+	ext(Permill::zero()).execute_with(|| {
+		set_level(TOKEN, 255);
+		assert!(SlipFeeLevel::<Test>::contains_key(TOKEN));
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 255);
+	});
+}
+
+#[test]
+fn set_asset_slip_fee_level_call_should_decode_when_level_is_above_full() {
 	let mut encoded = crate::Call::<Test>::set_asset_slip_fee_level {
 		asset_id: TOKEN,
-		level: pct(50),
+		level: 50,
 	}
 	.encode();
-	// The level is the last byte: `Percent` encodes as a single `u8`.
-	*encoded.last_mut().unwrap() = 101;
-	assert!(crate::Call::<Test>::decode(&mut &encoded[..]).is_err());
+	// The level is the last byte of the call.
+	*encoded.last_mut().unwrap() = 255;
+	assert_eq!(
+		crate::Call::<Test>::decode(&mut &encoded[..]),
+		Ok(crate::Call::<Test>::set_asset_slip_fee_level {
+			asset_id: TOKEN,
+			level: 255,
+		})
+	);
+}
+
+#[test]
+fn set_asset_slip_fee_level_should_store_single_byte_when_level_is_lowered() {
+	ext(Permill::zero()).execute_with(|| {
+		set_level(TOKEN, 50);
+		let raw = frame_support::storage::unhashed::get_raw(&SlipFeeLevel::<Test>::hashed_key_for(TOKEN));
+		assert_eq!(raw, Some(vec![50]));
+	});
 }
 
 #[test]
@@ -417,7 +437,7 @@ fn remove_asset_should_clear_slip_fee_level_when_asset_has_level() {
 fn slip_fee_level_should_be_full_when_asset_has_no_entry() {
 	ext(Permill::zero()).execute_with(|| {
 		assert!(!SlipFeeLevel::<Test>::contains_key(TOKEN));
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), Percent::one());
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 100);
 	});
 }
 
@@ -806,7 +826,130 @@ fn on_finalize_should_keep_slip_fee_level_when_block_ends() {
 		set_level(TOKEN, 50);
 		Trade::Sell.execute();
 		Omnipool::on_finalize(1);
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), pct(50));
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 50);
 		assert!(SlipFeeDelta::<Test>::get(TOKEN).is_zero());
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Levels above 100%
+// ---------------------------------------------------------------------------
+
+/// (level_in, level_out, amount, protocol fee). Computed from the formulas in integer
+/// arithmetic, not from the code.
+const SELL_RAISED_PINNED: [(u8, u8, Balance, Balance); 4] = [
+	(150, 100, 30_318_280_572_978, 1_296_837_153_936),
+	(100, 150, 30_677_537_930_930, 935_378_410_687),
+	(200, 200, 29_812_263_314_802, 1_805_910_898_933),
+	(255, 255, 29_296_595_766_331, 2_324_640_065_757),
+];
+const SELL_HUB_RAISED_PINNED: [(u8, u8, Balance, Balance); 3] = [
+	(100, 150, 70_000_000_000_000, 2_727_272_727_272),
+	(100, 200, 68_793_103_448_276, 3_571_428_571_428),
+	(100, 255, 67_512_690_355_330, 4_465_849_387_040),
+];
+/// Taken from the code, as the buy inverses round up. Selling these amounts through the forward
+/// formulas returns the bought amount plus 2 units.
+const BUY_RAISED_PINNED: [(u8, u8, Balance, Balance); 4] = [
+	(150, 100, 15_722_768_761_177, 130_074_582_121),
+	(100, 150, 15_666_711_444_623, 94_202_537_811),
+	(200, 200, 15_804_623_697_572, 182_451_384_959),
+	(255, 255, 15_887_931_543_155, 235_753_498_423),
+];
+const BUY_FOR_HUB_RAISED_PINNED: [(u8, u8, Balance, Balance); 3] = [
+	(100, 150, 6_598_984_771_575, 49_866_383_665),
+	(100, 200, 6_615_776_081_426, 66_657_693_516),
+	(100, 255, 6_634_345_496_301, 85_227_108_391),
+];
+
+fn assert_raised_pinned(trade: Trade, pinned: &[(u8, u8, Balance, Balance)]) {
+	for (level_in, level_out, amount, fee) in pinned {
+		let (pallet, math) = run(trade, Some((*level_in, *level_out)));
+		assert_eq!(pallet, math, "{trade:?} at {level_in}%/{level_out}%");
+		assert_eq!(pallet, (*amount, *fee), "{trade:?} at {level_in}%/{level_out}%");
+	}
+}
+
+#[test]
+fn sell_should_return_pinned_amounts_when_levels_are_raised() {
+	assert_raised_pinned(Trade::Sell, &SELL_RAISED_PINNED);
+}
+
+#[test]
+fn sell_hub_asset_should_return_pinned_amounts_when_level_is_raised() {
+	assert_raised_pinned(Trade::SellHub, &SELL_HUB_RAISED_PINNED);
+}
+
+#[test]
+fn buy_should_return_pinned_amounts_when_levels_are_raised() {
+	assert_raised_pinned(Trade::Buy, &BUY_RAISED_PINNED);
+}
+
+#[test]
+fn buy_for_hub_asset_should_return_pinned_amounts_when_level_is_raised() {
+	assert_raised_pinned(Trade::BuyForHub, &BUY_FOR_HUB_RAISED_PINNED);
+}
+
+#[test]
+fn router_quote_should_match_execution_when_level_is_raised_for_sell() {
+	ext(Permill::zero()).execute_with(|| {
+		enable_slip_fee(Trade::Sell.cap());
+		set_level(TOKEN, 200);
+		set_level(HDX, 150);
+		let quote = <Omnipool as TradeExecution<RuntimeOrigin, AccountId, AssetId, Balance>>::calculate_out_given_in(
+			PoolType::Omnipool,
+			TOKEN,
+			HDX,
+			SELL_AMOUNT,
+		)
+		.unwrap();
+		assert_eq!(quote, 29_856_768_206_576);
+		assert_eq!(Trade::Sell.execute(), quote);
+	});
+}
+
+#[test]
+fn router_quote_should_match_execution_when_level_is_raised_for_buy() {
+	ext(Permill::zero()).execute_with(|| {
+		enable_slip_fee(Trade::Buy.cap());
+		set_level(TOKEN, 200);
+		set_level(HDX, 150);
+		let quote = <Omnipool as TradeExecution<RuntimeOrigin, AccountId, AssetId, Balance>>::calculate_in_given_out(
+			PoolType::Omnipool,
+			TOKEN,
+			HDX,
+			BUY_AMOUNT,
+		)
+		.unwrap();
+		assert_eq!(quote, 15_796_505_565_515);
+		assert_eq!(Trade::Buy.execute(), quote);
+	});
+}
+
+#[test]
+fn sell_should_charge_capped_slip_fee_when_outflow_stays_below_shrunk_reserve() {
+	ext(Permill::zero()).execute_with(|| {
+		enable_slip_fee(Permill::from_percent(90));
+		set_level(TOKEN, 255);
+		// 1250 TOKEN take 500 of the 1300 hub reserve out; the level leaves 509.8 of it.
+		let before = Tokens::free_balance(HDX, &LP1);
+		assert_ok!(Omnipool::sell(RuntimeOrigin::signed(LP1), TOKEN, HDX, 1_250 * ONE, 0));
+		assert_eq!(
+			(Tokens::free_balance(HDX, &LP1) - before, last_protocol_fee()),
+			(49_504_950_495_049, 450_248_756_218_905)
+		);
+	});
+}
+
+#[test]
+fn sell_should_fail_when_outflow_reaches_shrunk_reserve() {
+	ext(Permill::zero()).execute_with(|| {
+		enable_slip_fee(Permill::from_percent(90));
+		set_level(TOKEN, 255);
+		// 1500 TOKEN take 557 of the 1300 hub reserve out; the level leaves 509.8 of it.
+		assert_noop!(
+			Omnipool::sell(RuntimeOrigin::signed(LP1), TOKEN, HDX, 1_500 * ONE, 0),
+			DispatchError::Arithmetic(sp_runtime::ArithmeticError::Overflow)
+		);
 	});
 }

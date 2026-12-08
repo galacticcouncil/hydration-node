@@ -964,10 +964,7 @@ fn omnipool_liquidity_state(slip_fee_levels: &[(AssetId, u8)]) -> routing::Liqui
 		slip_fee: Some(SlipFeeConfig {
 			max_slip_fee: sp_runtime::Permill::from_percent(50),
 		}),
-		slip_fee_levels: slip_fee_levels
-			.iter()
-			.map(|(asset, level)| (*asset, sp_runtime::Percent::from_percent(*level)))
-			.collect(),
+		slip_fee_levels: slip_fee_levels.iter().copied().collect(),
 		..Default::default()
 	};
 	(

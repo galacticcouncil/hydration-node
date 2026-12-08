@@ -3,11 +3,11 @@
 use codec::Decode;
 use codec::Encode;
 use core::marker::PhantomData;
-use hydra_dx_math::omnipool::apply_slip_fee_level;
 use hydra_dx_math::omnipool::types::HubTradeSlipFees;
 use hydra_dx_math::omnipool::types::SignedBalance;
 use hydra_dx_math::omnipool::types::TradeFee;
 use hydra_dx_math::omnipool::types::TradeSlipFees;
+use hydra_dx_math::omnipool::{apply_slip_fee_level, FULL_SLIP_FEE_LEVEL};
 use hydra_dx_math::support::rational::round_to_rational;
 use hydra_dx_math::support::rational::Rounding;
 use hydra_dx_math::types::Ratio;
@@ -24,7 +24,7 @@ use pallet_omnipool::types::Tradability;
 use primitive_types::U256;
 use primitives::constants::chain::CORE_ASSET_ID;
 use sp_runtime::traits::Zero;
-use sp_runtime::{Percent, Permill};
+use sp_runtime::Permill;
 use sp_std::collections::btree_map::BTreeMap;
 use sp_std::vec::Vec;
 
@@ -49,7 +49,7 @@ pub trait DataProvider {
 
 	fn slip_fee() -> Option<SlipFeeConfig>;
 
-	fn slip_fee_levels() -> impl Iterator<Item = (AssetId, Percent)>;
+	fn slip_fee_levels() -> impl Iterator<Item = (AssetId, u8)>;
 }
 
 /// Snapshot of Omnipool state for simulation purposes.
@@ -84,7 +84,7 @@ pub struct OmnipoolSnapshot {
 	/// Mirrors `Omnipool::SlipFeeLevel`; absent = full. Filled by `snapshot()` in-process and by
 	/// the node after decoding: skipping it keeps the encoding the runtime produces unchanged.
 	#[codec(skip)]
-	pub slip_fee_levels: BTreeMap<AssetId, Percent>,
+	pub slip_fee_levels: BTreeMap<AssetId, u8>,
 	/// Base (asset fee, protocol fee) per asset. When set, sells use these and no slip fee, as a
 	/// liquidation sale does on-chain. Set by the node, not shipped.
 	#[codec(skip)]
@@ -182,8 +182,12 @@ impl OmnipoolSnapshot {
 		current_hub_reserve: Balance,
 		max_slip_fee: Permill,
 	) -> (Balance, Permill) {
-		// Not `unwrap_or_default()`: `Percent::default()` is 0%, which would switch the fee off.
-		let level = self.slip_fee_levels.get(&asset_id).copied().unwrap_or(Percent::one());
+		// Not `unwrap_or_default()`: `u8::default()` is 0, which would switch the fee off.
+		let level = self
+			.slip_fee_levels
+			.get(&asset_id)
+			.copied()
+			.unwrap_or(FULL_SLIP_FEE_LEVEL);
 		apply_slip_fee_level(self.q0(asset_id, current_hub_reserve), max_slip_fee, level)
 	}
 
@@ -198,8 +202,7 @@ impl OmnipoolSnapshot {
 			.keys()
 			.filter_map(|asset_id| {
 				let key = pallet_omnipool::SlipFeeLevel::<T>::hashed_key_for(asset_id);
-				// A value above 100% does not decode and is dropped, which means full fee.
-				let level = Percent::decode(&mut &storage(&key)?[..]).ok()?;
+				let level = u8::decode(&mut &storage(&key)?[..]).ok()?;
 				Some((*asset_id, level))
 			})
 			.collect();

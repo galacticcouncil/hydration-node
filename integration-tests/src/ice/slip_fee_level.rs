@@ -11,7 +11,6 @@ use hydradx_traits::amm::AmmSimulator;
 use ice_support::{Balance, SolverMode};
 use orml_traits::MultiCurrency;
 use primitives::AccountId;
-use sp_runtime::Percent;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use xcm_emulator::Network;
@@ -30,7 +29,7 @@ fn set_level(asset_id: u32, level: u8) {
 	assert_ok!(Omnipool::set_asset_slip_fee_level(
 		RuntimeOrigin::root(),
 		asset_id,
-		Percent::from_percent(level)
+		level
 	));
 }
 
@@ -137,6 +136,41 @@ fn simulate_buy_should_match_pallet_when_level_is_lowered() {
 }
 
 #[test]
+fn simulate_sell_should_match_pallet_when_both_levels_are_raised() {
+	TestNet::reset();
+	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
+		enable_slip_fees();
+		set_level(VDOT, 255);
+		set_level(BNC, 150);
+		let outs = sell_vdot_for_bnc(1);
+		assert_eq!(outs[0].0, outs[0].1);
+	});
+}
+
+#[test]
+fn simulate_buy_should_match_pallet_when_levels_are_raised() {
+	TestNet::reset();
+	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
+		enable_slip_fees();
+		set_level(VDOT, 255);
+		set_level(BNC, 150);
+		endow(VDOT, 10 * VDOT_AMOUNT);
+		let alice: AccountId = ALICE.into();
+		let (_, simulated) = <Sim as AmmSimulator>::simulate_buy(VDOT, BNC, BNC_AMOUNT, Balance::MAX, &Sim::snapshot())
+			.expect("buy should simulate");
+		let before = Currencies::free_balance(VDOT, &alice);
+		assert_ok!(Omnipool::buy(
+			RuntimeOrigin::signed(alice.clone()),
+			BNC,
+			VDOT,
+			BNC_AMOUNT,
+			Balance::MAX
+		));
+		assert_eq!(simulated.amount_in, before - Currencies::free_balance(VDOT, &alice));
+	});
+}
+
+#[test]
 fn simulate_sell_should_match_pallet_when_lowered_asset_is_traded_twice_in_one_block() {
 	TestNet::reset();
 	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
@@ -221,10 +255,22 @@ fn fill_slip_fee_levels_should_match_snapshot_levels_when_read_from_raw_storage(
 		set_level(VDOT, 50);
 		set_level(BNC, 0);
 		let snapshot = Sim::snapshot();
-		assert_eq!(
-			snapshot.slip_fee_levels,
-			BTreeMap::from([(BNC, Percent::zero()), (VDOT, Percent::from_percent(50))])
-		);
+		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(BNC, 0), (VDOT, 50)]));
+
+		let mut refilled = snapshot.clone();
+		refilled.slip_fee_levels.clear();
+		refilled.fill_slip_fee_levels::<Runtime>(frame_support::storage::unhashed::get_raw);
+		assert_eq!(refilled.slip_fee_levels, snapshot.slip_fee_levels);
+	});
+}
+
+#[test]
+fn fill_slip_fee_levels_should_match_snapshot_levels_when_level_is_raised() {
+	TestNet::reset();
+	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
+		set_level(VDOT, 255);
+		let snapshot = Sim::snapshot();
+		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(VDOT, 255)]));
 
 		let mut refilled = snapshot.clone();
 		refilled.slip_fee_levels.clear();
