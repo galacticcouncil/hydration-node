@@ -355,6 +355,28 @@ fn should_use_hard_limit_in_get_valid_intents_with_oracle() {
 }
 
 #[test]
+fn solver_intents_should_exclude_due_dca_when_movable_reserve_is_below_one_trade() {
+	ExtBuilder::default()
+		.with_endowed_accounts(vec![(ALICE, HDX, 10 * ONE_HDX)])
+		.build()
+		.execute_with(|| {
+			let _ = with_transaction(|| {
+				set_block_number(100);
+				crate::Pallet::<Test>::add_intent(ALICE, dca_intent(ONE_HDX, ONE_DOT, Some(5 * ONE_HDX)))
+					.expect("should work");
+				set_block_number(110);
+				assert_eq!(crate::Pallet::<Test>::get_valid_intents().len(), 1);
+
+				set_movable_reserve(ALICE, HDX, ONE_HDX - 1);
+
+				assert!(crate::Pallet::<Test>::get_valid_intents().is_empty());
+
+				TransactionOutcome::Commit(DispatchResult::Ok(()))
+			});
+		});
+}
+
+#[test]
 fn should_use_hard_limit_when_oracle_unavailable() {
 	ExtBuilder::default()
 		.with_endowed_accounts(vec![(ALICE, HDX, 10 * ONE_HDX)])

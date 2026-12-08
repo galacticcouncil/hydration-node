@@ -208,30 +208,6 @@ pub(crate) fn build_extrinsic(
 	Some((opaque, decode_ms, solve_ms))
 }
 
-// TEMPORARY — delete with `ice_support::readmit` once the runtime pre-filter fix is live.
-fn readmit_withheld_dcas<B, BE, C>(client: &C, hash: B::Hash, block_no: u32, input: &mut SolverInput) -> usize
-where
-	B: BlockT,
-	BE: Backend<B>,
-	C: StorageProvider<B, BE>,
-{
-	let prefix = StorageKey([sp_core::twox_128(b"Intent"), sp_core::twox_128(b"Intents")].concat());
-	let pairs = match client.storage_pairs(hash, Some(&prefix), None) {
-		Ok(pairs) => pairs,
-		Err(e) => {
-			tracing::error!(target: LOG_TARGET, "reading Intent::Intents failed at block {block_no}: {e:?}");
-			return 0;
-		}
-	};
-	// The key ends in the `Blake2_128Concat` id; `data` is the stored `Intent`'s first field.
-	let stored = pairs.filter_map(|(key, value)| {
-		let id = ice_support::IntentId::decode(&mut &key.0[key.0.len().checked_sub(16)?..]).ok()?;
-		let data = ice_support::IntentData::decode(&mut &value.0[..]).ok()?;
-		Some((id, data))
-	});
-	ice_support::readmit::readmit_withheld_dcas(&mut input.intents, &input.existential_deposits, stored, block_no)
-}
-
 /// Unset reads as the pallet's default, `SELL`.
 fn hub_sells_allowed(hub_asset_tradability: Option<&[u8]>) -> bool {
 	hub_asset_tradability
@@ -340,10 +316,6 @@ where
 					}
 					match api.solver_input(hash) {
 						Ok(Some(mut input)) => {
-							let readmitted = readmit_withheld_dcas(&*client, hash, block_no, &mut input);
-							if readmitted > 0 {
-								tracing::info!(target: LOG_TARGET, "re-admitted {readmitted} withheld DCA intent(s) at block {block_no}");
-							}
 							let hub_sells_allowed = read_hub_sells_allowed(&*client, hash, block_no);
 							if !hub_sells_allowed {
 								let before = input.intents.len();

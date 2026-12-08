@@ -6255,7 +6255,7 @@ dependencies = [
 
 [[package]]
 name = "ice-support"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "frame-support",
  "hydra-dx-math",
@@ -9961,7 +9961,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-ice"
-version = "1.15.1"
+version = "1.15.2"
 dependencies = [
  "amm-simulator",
  "frame-benchmarking",
@@ -10056,7 +10056,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-intent"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
