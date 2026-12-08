@@ -376,7 +376,7 @@ checksum = "4436e0292ab1bb631b42973c61205e704475fe8126af845c8d923c0996328127"
 
 [[package]]
 name = "amm-simulator"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ethabi",
  "evm",
@@ -5732,7 +5732,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx"
-version = "15.9.3"
+version = "15.9.4"
 dependencies = [
  "amm-simulator",
  "async-trait",
@@ -6224,7 +6224,7 @@ dependencies = [
 
 [[package]]
 name = "ice-solver-bench"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "amm-simulator",
  "criterion",
@@ -11551,7 +11551,7 @@ dependencies = [
 
 [[package]]
 name = "pepl-worker"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "amm-simulator",
  "clap",
@@ -11566,6 +11566,7 @@ dependencies = [
  "futures",
  "hex",
  "hex-literal",
+ "hydra-dx-math",
  "hydradx-runtime",
  "hydradx-traits",
  "hyper 0.14.31",
@@ -11577,6 +11578,7 @@ dependencies = [
  "pallet-ice-runtime-api",
  "pallet-liquidation",
  "pallet-omnipool",
+ "pallet-stableswap",
  "parity-scale-codec",
  "pepl-worker-support",
  "pretty_assertions",
@@ -14210,7 +14212,7 @@ checksum = "48fd7bd8a6377e15ad9d42a8ec25371b94ddc67abe7c8b9127bec79bebaaae18"
 
 [[package]]
 name = "runtime-integration-tests"
-version = "1.130.1"
+version = "1.130.2"
 dependencies = [
  "amm-simulator",
  "cerebro-core",

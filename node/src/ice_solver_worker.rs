@@ -176,7 +176,8 @@ pub(crate) fn build_extrinsic(
 	};
 	let omnipool = Arc::make_mut(&mut state.0);
 	omnipool.hub_sells_disabled = !hub_sells_allowed;
-	omnipool.fill_slip_fee_levels::<hydradx_runtime::Runtime>(read_storage);
+	omnipool.fill_slip_fee_levels::<hydradx_runtime::Runtime>(&read_storage);
+	Arc::make_mut(&mut state.1).fill_asset_tradability::<hydradx_runtime::Runtime>(&read_storage);
 	// Reseed every solve — blocking-pool threads are reused.
 	ED_TL.with(|m| {
 		let mut m = m.borrow_mut();
@@ -337,11 +338,12 @@ where
 				let state_query_ms = t_state.elapsed().as_millis();
 				let intents = input.intents.len() as u32;
 
-				// A failed read leaves that asset at the full slip fee.
+				// A failed read counts as unset, so the solve still runs: full slip fee, no
+				// stableswap restriction.
 				let read_storage = |key: &[u8]| {
 					client
 						.storage(hash, &StorageKey(key.to_vec()))
-						.inspect_err(|e| tracing::error!(target: LOG_TARGET, "reading Omnipool::SlipFeeLevel failed at block {block_no}: {e:?}"))
+						.inspect_err(|e| tracing::error!(target: LOG_TARGET, "storage read failed at block {block_no}, key 0x{}: {e:?}", hex::encode(key)))
 						.ok()
 						.flatten()
 						.map(|data| data.0)
@@ -498,6 +500,83 @@ mod tests {
 		let key = level_key(15);
 		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| 255u8.encode()));
 		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(15, 255)]));
+	}
+
+	const APYUSD_SELLERS: [u128; 4] = [
+		33144046370632449282816344080435,
+		33144089314652652878652506128445,
+		33144115877964119020406833168453,
+		33144129048939387649026686992456,
+	];
+
+	/// `IceSolverApi_solver_input` at mainnet block 17915657, where
+	/// `Stableswap::AssetTradability(146, 46)` was `BUY | REMOVE_LIQUIDITY`.
+	fn apyusd_sell_disabled_input() -> SolverInput {
+		let fixture = include_str!("../../ice/solver-bench/tests/fixtures/mainnet_17915657_apyusd_sell_disabled.hex");
+		let bytes = hex::decode(fixture.trim()).expect("fixture is hex");
+		Option::<SolverInput>::decode(&mut &bytes[..])
+			.expect("fixture decodes")
+			.expect("fixture holds an input")
+	}
+
+	fn apyusd_tradability(key: &[u8]) -> Option<Vec<u8>> {
+		let apyusd_in_pool_146 = hex::decode(
+			"58972220a05bbe4c157921de509b5316ac9cb06b4d9903a0e21485d4124268386d0f8cdefa33f6dc9c046e4d1c1dec65920000002da4f3c07ffd328074ef96b9354ff00e2e000000",
+		)
+		.expect("key is hex");
+		(key == apyusd_in_pool_146).then(|| vec![0x0a])
+	}
+
+	fn resolved_ids(extrinsic: sp_runtime::OpaqueExtrinsic) -> Vec<u128> {
+		let extrinsic = HydraUncheckedExtrinsic::decode(&mut &extrinsic.encode()[..]).expect("built extrinsic decodes");
+		let RuntimeCall::ICE(pallet_ice::Call::submit_solution { solution }) = extrinsic.0.function else {
+			panic!("expected submit_solution");
+		};
+		let mut ids: Vec<u128> = solution.resolved_intents.iter().map(|r| r.id).collect();
+		ids.sort_unstable();
+		ids
+	}
+
+	#[test]
+	fn build_extrinsic_should_leave_out_apyusd_sellers_when_storage_disables_the_sell() {
+		let (extrinsic, _, _) = build_extrinsic(
+			apyusd_sell_disabled_input(),
+			17_915_657,
+			&SolverOptions::default(),
+			true,
+			apyusd_tradability,
+		)
+		.expect("a solution is built");
+
+		assert_eq!(
+			resolved_ids(extrinsic),
+			vec![
+				33141371998570131019442159631737,
+				33142603208056586689755217936140,
+				33143229438124400981613477904240,
+				33143229880846258750642716688241,
+				33143251906258682759847346192243,
+				33143961478716222071459807248380,
+				33144135357725860857693339664458,
+				33144162142398255883962286096465,
+				33144164688048938055880409104466,
+			]
+		);
+	}
+
+	#[test]
+	fn build_extrinsic_should_still_solve_when_tradability_cannot_be_read() {
+		let (extrinsic, _, _) = build_extrinsic(
+			apyusd_sell_disabled_input(),
+			17_915_657,
+			&SolverOptions::default(),
+			true,
+			|_| None,
+		)
+		.expect("a solution is built");
+
+		let resolved = resolved_ids(extrinsic);
+		assert!(APYUSD_SELLERS.iter().all(|id| resolved.contains(id)));
 	}
 
 	#[test]

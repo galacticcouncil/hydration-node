@@ -23,6 +23,7 @@ use ice_support::Balance;
 use pallet_stableswap::types::PoolInfo;
 use pallet_stableswap::types::PoolPegInfo;
 use pallet_stableswap::types::PoolSnapshot;
+use pallet_stableswap::types::Tradability;
 use sp_runtime::FixedPointNumber;
 use sp_std::collections::btree_map::BTreeMap;
 use sp_std::vec::Vec;
@@ -43,6 +44,11 @@ pub struct Simulator<DataProvider>(PhantomData<DataProvider>);
 pub struct StableswapSnapshot {
 	pub pools: BTreeMap<AssetId, PoolSnapshot<AssetId>>,
 	pub min_trading_limit: Balance,
+	/// Mirrors `Stableswap::AssetTradability`, keyed by `(pool_id, asset_id)`; absent = every
+	/// operation allowed. Filled by the node after decoding, not shipped: skipping it keeps the
+	/// encoding the runtime produces unchanged.
+	#[codec(skip)]
+	pub tradability: BTreeMap<(AssetId, AssetId), Tradability>,
 }
 
 impl StableswapSnapshot {
@@ -53,6 +59,24 @@ impl StableswapSnapshot {
 	pub fn with_updated_pool(mut self, pool_id: AssetId, snapshot: PoolSnapshot<AssetId>) -> Self {
 		self.pools.insert(pool_id, snapshot);
 		self
+	}
+
+	/// Fills `tradability` from raw `Stableswap::AssetTradability` storage. `storage` returns the
+	/// value under a key, `None` when unset.
+	pub fn fill_asset_tradability<T>(&mut self, storage: impl Fn(&[u8]) -> Option<Vec<u8>>)
+	where
+		T: pallet_stableswap::Config<AssetId = AssetId>,
+	{
+		self.tradability = self
+			.pools
+			.iter()
+			.flat_map(|(pool_id, pool)| pool.assets.iter().map(move |asset_id| (*pool_id, *asset_id)))
+			.filter_map(|(pool_id, asset_id)| {
+				let key = pallet_stableswap::AssetTradability::<T>::hashed_key_for(pool_id, asset_id);
+				let state = Tradability::decode(&mut &storage(&key)?[..]).ok()?;
+				Some(((pool_id, asset_id), state))
+			})
+			.collect();
 	}
 }
 
@@ -123,6 +147,7 @@ impl<DP: DataProvider> AmmSimulator for Simulator<DP> {
 		StableswapSnapshot {
 			pools,
 			min_trading_limit: DP::min_trading_limit(),
+			tradability: BTreeMap::new(),
 		}
 	}
 
@@ -142,6 +167,10 @@ impl<DP: DataProvider> AmmSimulator for Simulator<DP> {
 		}
 
 		let (pool_id, pool_snapshot) = find_pool(asset_in, asset_out, snapshot)?;
+
+		if !hop_allowed(pool_id, asset_in, asset_out, snapshot) {
+			return Err(SimulatorError::Other);
+		}
 
 		if asset_in == pool_id {
 			return simulate_remove_liquidity_sell(
@@ -173,6 +202,10 @@ impl<DP: DataProvider> AmmSimulator for Simulator<DP> {
 		}
 
 		let (pool_id, pool_snapshot) = find_pool(asset_in, asset_out, snapshot)?;
+
+		if !hop_allowed(pool_id, asset_in, asset_out, snapshot) {
+			return Err(SimulatorError::Other);
+		}
 
 		if asset_in == pool_id {
 			return simulate_remove_liquidity_buy(
@@ -312,12 +345,8 @@ impl<DP: DataProvider> AmmSimulator for Simulator<DP> {
 	}
 
 	fn can_trade(asset_in: AssetId, asset_out: AssetId, snapshot: &Self::Snapshot) -> Option<PoolType<AssetId>> {
-		// Use existing find_pool logic to check if both assets are in the same pool
-		if let Ok((pool_id, _)) = find_pool(asset_in, asset_out, snapshot) {
-			Some(PoolType::Stableswap(pool_id))
-		} else {
-			None
-		}
+		let (pool_id, _) = find_pool(asset_in, asset_out, snapshot).ok()?;
+		hop_allowed(pool_id, asset_in, asset_out, snapshot).then_some(PoolType::Stableswap(pool_id))
 	}
 
 	fn pool_edges(snapshot: &Self::Snapshot) -> Vec<PoolEdge<AssetId>> {
@@ -337,6 +366,27 @@ impl<DP: DataProvider> AmmSimulator for Simulator<DP> {
 				}
 			})
 			.collect()
+	}
+}
+
+/// Whether the pallet would execute the hop: a swap needs `SELL` on `asset_in` and `BUY` on
+/// `asset_out`; a hop to or from the share asset is a liquidity operation on the other asset.
+fn hop_allowed(pool_id: AssetId, asset_in: AssetId, asset_out: AssetId, snapshot: &StableswapSnapshot) -> bool {
+	let allows = |asset_id: AssetId, operation: Tradability| {
+		snapshot
+			.tradability
+			.get(&(pool_id, asset_id))
+			.copied()
+			.unwrap_or_default()
+			.contains(operation)
+	};
+
+	if asset_in == pool_id {
+		allows(asset_out, Tradability::REMOVE_LIQUIDITY)
+	} else if asset_out == pool_id {
+		allows(asset_in, Tradability::ADD_LIQUIDITY)
+	} else {
+		allows(asset_in, Tradability::SELL) && allows(asset_out, Tradability::BUY)
 	}
 }
 
@@ -656,6 +706,7 @@ mod tests {
 		let snapshot = StableswapSnapshot {
 			pools,
 			min_trading_limit: 1000,
+			tradability: BTreeMap::new(),
 		};
 
 		let result = find_pool(10, 11, &snapshot);
@@ -672,5 +723,287 @@ mod tests {
 
 		let result = find_pool(99, 98, &snapshot);
 		assert!(result.is_err());
+	}
+
+	struct NoData;
+
+	impl DataProvider for NoData {
+		type BlockNumber = u32;
+
+		fn pools() -> impl Iterator<Item = (AssetId, PoolInfo<AssetId, u32>)> {
+			core::iter::empty()
+		}
+		fn pool_pegs(_: AssetId) -> Option<PoolPegInfo<u32, AssetId>> {
+			None
+		}
+		fn create_snapshot(_: AssetId) -> Option<PoolSnapshot<AssetId>> {
+			None
+		}
+		fn min_trading_limit() -> Balance {
+			0
+		}
+	}
+
+	type Sim = Simulator<NoData>;
+
+	const POOL: AssetId = 100;
+	const OTHER_POOL: AssetId = 200;
+	const A: AssetId = 10;
+	const B: AssetId = 11;
+	const C: AssetId = 12;
+	const TRI_POOL: AssetId = 300;
+	const D: AssetId = 20;
+	const E: AssetId = 21;
+	const F: AssetId = 22;
+	const ONE: Balance = 1_000_000_000_000_000_000;
+	const AMOUNT: Balance = 1_000 * ONE;
+
+	fn pool(assets: &[AssetId]) -> PoolSnapshot<AssetId> {
+		PoolSnapshot {
+			assets: assets.to_vec().try_into().unwrap(),
+			reserves: vec![AssetReserve::new(1_000_000 * ONE, 18); assets.len()]
+				.try_into()
+				.unwrap(),
+			amplification: 100,
+			fee: sp_runtime::Permill::from_parts(400),
+			block_fee: sp_runtime::Permill::from_parts(400),
+			pegs: vec![(1, 1); assets.len()].try_into().unwrap(),
+			share_issuance: assets.len() as Balance * 1_000_000 * ONE,
+		}
+	}
+
+	/// Pool 100 holds A and B, pool 200 holds A and C, pool 300 holds D, E and F.
+	fn snapshot(tradability: &[((AssetId, AssetId), Tradability)]) -> StableswapSnapshot {
+		StableswapSnapshot {
+			pools: BTreeMap::from([
+				(POOL, pool(&[A, B])),
+				(OTHER_POOL, pool(&[A, C])),
+				(TRI_POOL, pool(&[D, E, F])),
+			]),
+			min_trading_limit: 1_000,
+			tradability: tradability.iter().copied().collect(),
+		}
+	}
+
+	fn all_but(operation: Tradability) -> Tradability {
+		Tradability::default() - operation
+	}
+
+	fn sell(
+		asset_in: AssetId,
+		asset_out: AssetId,
+		snapshot: &StableswapSnapshot,
+	) -> Result<TradeResult, SimulatorError> {
+		Sim::simulate_sell(asset_in, asset_out, AMOUNT, 0, snapshot).map(|(_, trade)| trade)
+	}
+
+	fn buy(
+		asset_in: AssetId,
+		asset_out: AssetId,
+		snapshot: &StableswapSnapshot,
+	) -> Result<TradeResult, SimulatorError> {
+		Sim::simulate_buy(asset_in, asset_out, AMOUNT, Balance::MAX, snapshot).map(|(_, trade)| trade)
+	}
+
+	#[test]
+	fn simulate_sell_should_fail_when_asset_in_lacks_sell() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::SELL))]);
+
+		assert_eq!(sell(A, B, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn simulate_sell_should_fail_when_asset_out_lacks_buy() {
+		let snapshot = snapshot(&[((POOL, B), all_but(Tradability::BUY))]);
+
+		assert_eq!(sell(A, B, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn simulate_sell_should_fail_when_asset_sold_for_shares_lacks_add_liquidity() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::ADD_LIQUIDITY))]);
+
+		assert_eq!(sell(A, POOL, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn simulate_sell_should_fail_when_asset_bought_with_shares_lacks_remove_liquidity() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::REMOVE_LIQUIDITY))]);
+
+		assert_eq!(sell(POOL, A, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn simulate_sell_should_fail_when_asset_in_is_frozen() {
+		let snapshot = snapshot(&[((POOL, A), Tradability::FROZEN)]);
+
+		assert_eq!(sell(A, B, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn simulate_buy_should_fail_when_asset_in_lacks_sell() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::SELL))]);
+
+		assert_eq!(buy(A, B, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn simulate_buy_should_fail_when_asset_out_lacks_buy() {
+		let snapshot = snapshot(&[((POOL, B), all_but(Tradability::BUY))]);
+
+		assert_eq!(buy(A, B, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn simulate_buy_should_fail_when_asset_paid_for_shares_lacks_add_liquidity() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::ADD_LIQUIDITY))]);
+
+		assert_eq!(buy(A, POOL, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn simulate_buy_should_fail_when_asset_withdrawn_for_shares_lacks_remove_liquidity() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::REMOVE_LIQUIDITY))]);
+
+		assert_eq!(buy(POOL, A, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn can_trade_should_return_none_when_asset_in_lacks_sell() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::SELL))]);
+
+		assert_eq!(Sim::can_trade(A, B, &snapshot), None);
+	}
+
+	#[test]
+	fn can_trade_should_return_the_pool_when_only_the_opposite_direction_is_disabled() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::SELL))]);
+
+		assert_eq!(Sim::can_trade(B, A, &snapshot), Some(PoolType::Stableswap(POOL)));
+	}
+
+	#[test]
+	fn simulate_sell_should_match_unrestricted_trade_when_only_the_opposite_direction_is_disabled() {
+		let unrestricted = sell(B, A, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let snapshot = snapshot(&[((POOL, A), Tradability::BUY | Tradability::REMOVE_LIQUIDITY)]);
+
+		assert_eq!(sell(B, A, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_buy_should_match_unrestricted_trade_when_only_the_opposite_direction_is_disabled() {
+		let unrestricted = buy(B, A, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let snapshot = snapshot(&[((POOL, A), Tradability::BUY | Tradability::REMOVE_LIQUIDITY)]);
+
+		assert_eq!(buy(B, A, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_sell_should_match_unrestricted_withdrawal_when_only_sell_and_add_liquidity_are_disabled() {
+		let unrestricted = sell(POOL, A, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let snapshot = snapshot(&[((POOL, A), Tradability::BUY | Tradability::REMOVE_LIQUIDITY)]);
+
+		assert_eq!(sell(POOL, A, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_sell_should_match_unrestricted_trade_when_only_liquidity_flags_are_disabled() {
+		let unrestricted = sell(A, B, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let swaps_only = Tradability::SELL | Tradability::BUY;
+		let snapshot = snapshot(&[((POOL, A), swaps_only), ((POOL, B), swaps_only)]);
+
+		assert_eq!(sell(A, B, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_sell_should_match_unrestricted_deposit_when_only_sell_and_buy_are_disabled() {
+		let unrestricted = sell(A, POOL, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let liquidity_only = Tradability::ADD_LIQUIDITY | Tradability::REMOVE_LIQUIDITY;
+		let snapshot = snapshot(&[((POOL, A), liquidity_only)]);
+
+		assert_eq!(sell(A, POOL, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_sell_should_match_unrestricted_trade_when_the_asset_is_frozen_in_another_pool() {
+		let unrestricted = sell(A, C, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let snapshot = snapshot(&[((POOL, A), Tradability::FROZEN)]);
+
+		assert_eq!(sell(A, C, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_sell_should_match_unrestricted_trade_when_a_third_asset_of_the_pool_is_frozen() {
+		let unrestricted = sell(E, F, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let snapshot = snapshot(&[((TRI_POOL, D), Tradability::FROZEN)]);
+
+		assert_eq!(sell(E, F, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_buy_should_match_unrestricted_trade_when_a_third_asset_of_the_pool_is_frozen() {
+		let unrestricted = buy(E, F, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let snapshot = snapshot(&[((TRI_POOL, D), Tradability::FROZEN)]);
+
+		assert_eq!(buy(E, F, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_sell_should_match_unrestricted_deposit_when_another_asset_of_the_pool_is_frozen() {
+		let unrestricted = sell(E, TRI_POOL, &snapshot(&[]));
+		assert!(unrestricted.is_ok());
+		let snapshot = snapshot(&[((TRI_POOL, D), Tradability::FROZEN)]);
+
+		assert_eq!(sell(E, TRI_POOL, &snapshot), unrestricted);
+	}
+
+	#[test]
+	fn simulate_sell_should_fail_when_asset_out_is_frozen() {
+		let snapshot = snapshot(&[((TRI_POOL, D), Tradability::FROZEN)]);
+
+		assert_eq!(sell(E, D, &snapshot), Err(SimulatorError::Other));
+	}
+
+	#[test]
+	fn can_trade_should_return_the_pool_when_a_third_asset_of_the_pool_is_frozen() {
+		let snapshot = snapshot(&[((TRI_POOL, D), Tradability::FROZEN)]);
+
+		assert_eq!(Sim::can_trade(E, F, &snapshot), Some(PoolType::Stableswap(TRI_POOL)));
+	}
+
+	#[test]
+	fn simulate_sell_should_keep_tradability_in_the_returned_snapshot() {
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::SELL))]);
+
+		let (after, _) = Sim::simulate_sell(B, A, AMOUNT, 0, &snapshot).unwrap();
+
+		assert_eq!(after.tradability, snapshot.tradability);
+	}
+
+	#[test]
+	fn get_spot_price_should_match_unrestricted_price_when_the_direction_is_disabled() {
+		let unrestricted = Sim::get_spot_price(A, B, &snapshot(&[])).map(|price| (price.n, price.d));
+		assert!(unrestricted.is_ok());
+		let snapshot = snapshot(&[((POOL, A), all_but(Tradability::SELL))]);
+
+		assert_eq!(
+			Sim::get_spot_price(A, B, &snapshot).map(|price| (price.n, price.d)),
+			unrestricted
+		);
+	}
+
+	#[test]
+	fn snapshot_encoding_should_not_change_when_tradability_is_set() {
+		let shipped = snapshot(&[]).encode();
+
+		assert_eq!(snapshot(&[((POOL, A), Tradability::FROZEN)]).encode(), shipped);
 	}
 }

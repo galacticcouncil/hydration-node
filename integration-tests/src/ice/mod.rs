@@ -16,5 +16,6 @@ mod recorder;
 mod slip_fee_level;
 mod solver;
 mod split;
+mod stableswap_tradability;
 mod stuck_intents;
 mod whole_output;
