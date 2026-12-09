@@ -1075,6 +1075,176 @@ fn decode_liquidity_state_should_return_none_when_snapshot_is_malformed() {
 	assert!(routing::decode_liquidity_state(&[0xFF, 0x01], "test").is_none());
 }
 
+use hydradx_traits::router::PoolType;
+
+const STABLE_POOL: AssetId = 100;
+const STABLE_SALE_AMOUNT: Balance = 2_000 * 10u128.pow(12);
+
+fn stableswap_flags(bits: u8) -> pallet_stableswap::types::Tradability {
+	pallet_stableswap::types::Tradability::from_bits_truncate(bits)
+}
+
+/// As mainnet pool 146 held apyUSD: it can be bought and withdrawn, not sold or added.
+const BUY_AND_REMOVE_ONLY: u8 = 0b1010;
+const SELL_AND_ADD_ONLY: u8 = 0b0101;
+
+/// `omnipool_liquidity_state` plus stableswap pool 100 holding assets 5 and 10, the better venue.
+/// `stored` is `Stableswap::AssetTradability` of the pool as the worker reads it from storage.
+fn liquidity_state_with_stable_pool(stored: &[(AssetId, u8)]) -> routing::LiquidityState {
+	use hydra_dx_math::stableswap::types::AssetReserve;
+	use pallet_stableswap::types::PoolSnapshot;
+
+	let mut state = omnipool_liquidity_state(&[]);
+	let pool = PoolSnapshot {
+		assets: vec![5, 10].try_into().unwrap(),
+		reserves: vec![AssetReserve::new(1_000_000 * 10u128.pow(12), 12); 2]
+			.try_into()
+			.unwrap(),
+		amplification: 100,
+		fee: sp_runtime::Permill::from_parts(400),
+		block_fee: sp_runtime::Permill::from_parts(400),
+		pegs: vec![(1, 1); 2].try_into().unwrap(),
+		share_issuance: 2_000_000 * 10u128.pow(18),
+	};
+	std::sync::Arc::make_mut(&mut state.1).pools.insert(STABLE_POOL, pool);
+	let stored: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = stored
+		.iter()
+		.map(|(asset_id, bits)| {
+			let key =
+				pallet_stableswap::AssetTradability::<hydradx_runtime::Runtime>::hashed_key_for(STABLE_POOL, asset_id);
+			(key, vec![*bits])
+		})
+		.collect();
+	routing::fill_from_storage(&mut state, |key| stored.get(key).cloned());
+	state
+}
+
+/// `liquidity_state_with_stable_pool` with the Omnipool emptied, so the pool is the only venue.
+fn liquidity_state_with_stable_pool_only(stored: &[(AssetId, u8)]) -> routing::LiquidityState {
+	let mut state = liquidity_state_with_stable_pool(stored);
+	std::sync::Arc::make_mut(&mut state.0).assets.clear();
+	state
+}
+
+fn stable_sale_decision(collateral_asset: AssetId, debt_asset: AssetId) -> LiquidationDecision {
+	LiquidationDecision {
+		debt_to_cover: STABLE_SALE_AMOUNT / 2,
+		collateral_amount: STABLE_SALE_AMOUNT,
+		..routable_decision(collateral_asset, debt_asset)
+	}
+}
+
+fn route_of(hops: &[(hydradx_traits::router::PoolType<AssetId>, AssetId, AssetId)]) -> Route<AssetId> {
+	Route::truncate_from(
+		hops.iter()
+			.map(|(pool, asset_in, asset_out)| hydradx_traits::router::Trade {
+				pool: *pool,
+				asset_in: *asset_in,
+				asset_out: *asset_out,
+			})
+			.collect(),
+	)
+}
+
+#[test]
+fn fill_from_storage_should_set_stableswap_tradability_when_storage_holds_an_entry() {
+	let state = liquidity_state_with_stable_pool(&[(5, BUY_AND_REMOVE_ONLY)]);
+
+	assert_eq!(
+		state.1.tradability,
+		[((STABLE_POOL, 5), stableswap_flags(BUY_AND_REMOVE_ONLY))]
+			.into_iter()
+			.collect()
+	);
+}
+
+// Guard: a read that fails reaches the worker as `None`, and must not stop liquidations.
+#[test]
+fn fill_from_storage_should_leave_stableswap_unrestricted_when_storage_returns_nothing() {
+	let state = liquidity_state_with_stable_pool(&[]);
+
+	assert!(state.1.tradability.is_empty());
+	assert_eq!(
+		routing::best_sell_route(&state, 5, 10, STABLE_SALE_AMOUNT),
+		Some((
+			route_of(&[(PoolType::Stableswap(STABLE_POOL), 5, 10)]),
+			1_999_160_412_509_871
+		))
+	);
+}
+
+#[test]
+fn route_decision_should_return_no_route_when_the_only_pool_refuses_the_collateral_sale() {
+	let state = liquidity_state_with_stable_pool_only(&[(5, BUY_AND_REMOVE_ONLY)]);
+
+	assert_eq!(
+		routing::route_decision(InstanceKind::Generic, Some(&state), stable_sale_decision(5, 10), "test"),
+		Err(routing::Unroutable::NoRoute)
+	);
+}
+
+#[test]
+fn route_decision_should_return_no_route_when_the_only_pool_refuses_to_pay_out_the_debt_asset() {
+	let state = liquidity_state_with_stable_pool_only(&[(10, SELL_AND_ADD_ONLY)]);
+
+	assert_eq!(
+		routing::route_decision(InstanceKind::Generic, Some(&state), stable_sale_decision(5, 10), "test"),
+		Err(routing::Unroutable::NoRoute)
+	);
+}
+
+// Guard: the flags of mainnet pool 146 leave the other direction open, and the worker must keep
+// using it.
+#[test]
+fn route_decision_should_route_through_the_pool_when_only_the_opposite_direction_is_disabled() {
+	let decision = stable_sale_decision(10, 5);
+	let unrestricted = routing::route_decision(
+		InstanceKind::Generic,
+		Some(&liquidity_state_with_stable_pool_only(&[])),
+		decision.clone(),
+		"test",
+	);
+	assert_eq!(
+		unrestricted,
+		Ok(LiquidationDecision {
+			route: route_of(&[(PoolType::Stableswap(STABLE_POOL), 10, 5)]),
+			..decision.clone()
+		})
+	);
+	let state = liquidity_state_with_stable_pool_only(&[(5, BUY_AND_REMOVE_ONLY)]);
+
+	assert_eq!(
+		routing::route_decision(InstanceKind::Generic, Some(&state), decision, "test"),
+		unrestricted
+	);
+}
+
+#[test]
+fn route_decision_should_sell_on_another_venue_when_the_pool_refuses_the_collateral_sale() {
+	let decision = stable_sale_decision(5, 10);
+	assert_eq!(
+		routing::route_decision(
+			InstanceKind::Generic,
+			Some(&liquidity_state_with_stable_pool(&[])),
+			decision.clone(),
+			"test"
+		),
+		Ok(LiquidationDecision {
+			route: route_of(&[(PoolType::Stableswap(STABLE_POOL), 5, 10)]),
+			..decision.clone()
+		})
+	);
+	let state = liquidity_state_with_stable_pool(&[(5, BUY_AND_REMOVE_ONLY)]);
+
+	assert_eq!(
+		routing::route_decision(InstanceKind::Generic, Some(&state), decision.clone(), "test"),
+		Ok(LiquidationDecision {
+			route: route_of(&[(PoolType::Omnipool, 5, 10)]),
+			..decision
+		})
+	);
+}
+
 #[test]
 fn first_viable_liquidation_should_return_next_option_when_first_dry_run_fails() {
 	let pool = EvmAddress::repeat_byte(0x11);

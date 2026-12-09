@@ -30,8 +30,7 @@ type Simulator = HydrationSimulator<PeplSimulatorConfig>;
 /// `None` when the runtime predates `LiquidityStateApi` or the snapshot does not decode with this
 /// binary's types — callers then fall back to the router's stored routes.
 ///
-/// `read_storage` reads a raw storage value at `at`; the snapshot does not ship
-/// `Omnipool::SlipFeeLevel`, so it is filled from storage after decoding.
+/// `read_storage` reads a raw storage value at `at`.
 pub fn fetch_liquidity_state<B, Api>(
 	api: &Api,
 	at: B::Hash,
@@ -55,7 +54,7 @@ where
 		.ok()?;
 	let fetched = timer.elapsed();
 	let mut state = decode_liquidity_state(&raw.state, log_prefix)?;
-	std::sync::Arc::make_mut(&mut state.0).fill_slip_fee_levels::<hydradx_runtime::Runtime>(read_storage);
+	fill_from_storage(&mut state, read_storage);
 	if api_version >= 2 {
 		match api.omnipool_base_fees(at) {
 			Ok(fees) => std::sync::Arc::make_mut(&mut state.0).base_fees = Some(fees.into_iter().collect()),
@@ -66,6 +65,12 @@ where
 	}
 	log::debug!(target: LOG_TARGET, "{log_prefix:?} fetch_liquidity_state(): {} bytes, fetch {:?}, decode {:?}", raw.state.len(), fetched, timer.elapsed().saturating_sub(fetched));
 	Some(state)
+}
+
+/// Fills what the snapshot does not ship. A value `read_storage` cannot return counts as unset.
+pub fn fill_from_storage(state: &mut LiquidityState, read_storage: impl Fn(&[u8]) -> Option<Vec<u8>>) {
+	std::sync::Arc::make_mut(&mut state.0).fill_slip_fee_levels::<hydradx_runtime::Runtime>(&read_storage);
+	std::sync::Arc::make_mut(&mut state.1).fill_asset_tradability::<hydradx_runtime::Runtime>(&read_storage);
 }
 
 pub fn decode_liquidity_state(raw: &[u8], log_prefix: &str) -> Option<LiquidityState> {
