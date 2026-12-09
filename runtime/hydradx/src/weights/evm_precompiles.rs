@@ -15,8 +15,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! placeholder weights for `evm_precompile_modexp`: the `modexp_odd_*` results of polkadot-sdk#14177
-//! (asset-hub-westend reference machine). regenerate with `scripts/benchmarking.sh` on the bench machine.
+//! placeholder weights for `evm_precompiles`: `modexp_odd_*` from polkadot-sdk#14177 (asset-hub-westend), bn128 and
+//! blake2f from pallet-revive's `SubstrateWeight`. regenerate with `scripts/benchmarking.sh` on the bench machine.
 
 #![cfg_attr(rustfmt, rustfmt_skip)]
 #![allow(unused_parens)]
@@ -27,12 +27,12 @@ use frame_support::{traits::Get, weights::{Weight, constants::RocksDbWeight}};
 use core::marker::PhantomData;
 use crate::*;
 
-/// Weights for `evm_precompile_modexp`.
+/// Weights for `evm_precompiles`.
 pub struct WeightInfo<T>(PhantomData<T>);
 
-/// Weights for `evm_precompile_modexp` using the HydraDX node and recommended hardware.
+/// Weights for `evm_precompiles` using the HydraDX node and recommended hardware.
 pub struct HydraWeight<T>(PhantomData<T>);
-impl<T: frame_system::Config> evm_precompile_modexp::WeightInfo for HydraWeight<T> {
+impl<T: frame_system::Config> evm_precompiles::WeightInfo for HydraWeight<T> {
 	/// The range of component `e` is `[0, 31]`.
 	fn modexp_odd_32(e: u32, ) -> Weight {
 		// Minimum execution time: 39_789_000 picoseconds.
@@ -62,5 +62,25 @@ impl<T: frame_system::Config> evm_precompile_modexp::WeightInfo for HydraWeight<
 		// Minimum execution time: 10_857_102_000 picoseconds.
 		Weight::from_parts(10_891_318_984, 0)
 			.saturating_add(Weight::from_parts(8_134_784_437, 0).saturating_mul(e.into()))
+	}
+	fn bn128_add() -> Weight {
+		// Minimum execution time: 14_823_000 picoseconds.
+		Weight::from_parts(16_528_000, 0)
+	}
+	fn bn128_mul() -> Weight {
+		// Minimum execution time: 979_841_000 picoseconds.
+		Weight::from_parts(992_530_000, 0)
+	}
+	/// The range of component `n` is `[1, 16]`.
+	fn bn128_pairing(n: u32, ) -> Weight {
+		// Minimum execution time: 1_067_000 picoseconds.
+		Weight::from_parts(4_753_150_211, 0)
+			.saturating_add(Weight::from_parts(6_007_793_645, 0).saturating_mul(n.into()))
+	}
+	/// The range of component `r` is `[0, 1200]`.
+	fn blake2f(r: u32, ) -> Weight {
+		// Minimum execution time: 1_093_000 picoseconds.
+		Weight::from_parts(1_480_121, 0)
+			.saturating_add(Weight::from_parts(29_667, 0).saturating_mul(r.into()))
 	}
 }

@@ -107,4 +107,10 @@ where
 			0,
 		))
 	}
+
+	/// charges a benchmarked weight: ref time as gas, proof size as external cost
+	pub fn record_weight(handle: &mut impl PrecompileHandle, weight: Weight) -> Result<(), ExitError> {
+		handle.record_cost(<Runtime as pallet_evm::Config>::GasWeightMapping::weight_to_gas(weight))?;
+		handle.record_external_cost(None, Some(weight.proof_size()), None)
+	}
 }

@@ -26,14 +26,12 @@ use crate::evm::precompiles::{
 	erc20_mapping::is_asset_address,
 	multicurrency::MultiCurrencyPrecompile,
 };
-use codec::Decode;
+use codec::{Decode, DecodeLimit};
 use frame_support::dispatch::{GetDispatchInfo, PostDispatchInfo};
 use pallet_evm::{
 	AddressMapping, ExitError, ExitRevert, ExitSucceed, IsPrecompileResult, Precompile, PrecompileFailure,
 	PrecompileHandle, PrecompileOutput, PrecompileResult, PrecompileSet,
 };
-use pallet_evm_precompile_blake2::Blake2F;
-use pallet_evm_precompile_bn128::{Bn128Add, Bn128Mul, Bn128Pairing};
 use pallet_evm_precompile_simple::{ECRecover, Identity, Ripemd160, Sha256};
 use sp_runtime::traits::{Dispatchable, One};
 
@@ -49,8 +47,8 @@ pub mod chainlink_adapter;
 pub mod costs;
 pub mod erc20_mapping;
 pub mod handle;
-pub mod modexp;
 pub mod multicurrency;
+pub mod pricing;
 pub mod substrate;
 
 pub type EvmResult<T = ()> = Result<T, PrecompileFailure>;
@@ -174,15 +172,15 @@ where
 		} else if address == IDENTITY {
 			Some(Identity::execute(handle))
 		} else if address == MODEXP {
-			Some(modexp::Modexp::<R, crate::weights::evm_precompile_modexp::HydraWeight<R>>::execute(handle))
+			Some(pricing::Modexp::<R, PrecompileWeights<R>>::execute(handle))
 		} else if address == BN_ADD {
-			Some(Bn128Add::execute(handle))
+			Some(pricing::Bn128Add::<R, PrecompileWeights<R>>::execute(handle))
 		} else if address == BN_MUL {
-			Some(Bn128Mul::execute(handle))
+			Some(pricing::Bn128Mul::<R, PrecompileWeights<R>>::execute(handle))
 		} else if address == BN_PAIRING {
-			Some(Bn128Pairing::execute(handle))
+			Some(pricing::Bn128Pairing::<R, PrecompileWeights<R>>::execute(handle))
 		} else if address == BLAKE2F {
-			Some(Blake2F::execute(handle))
+			Some(pricing::Blake2F::<R, PrecompileWeights<R>>::execute(handle))
 		} else if address == CALLPERMIT {
 			Some(pallet_evm_precompile_call_permit::CallPermitPrecompile::<R>::execute(
 				handle,
@@ -198,21 +196,7 @@ where
 				crate::evm::precompiles::GigaHdxATokenAddress,
 			>::execute(handle))
 		} else if address == DISPATCH_ADDR {
-			let caller_account = R::AddressMapping::into_account_id(handle.context().caller);
-			let original_nonce = frame_system::Pallet::<R>::account_nonce(caller_account.clone());
-
-			let dispatch_precompile_result = pallet_evm_precompile_dispatch::Dispatch::<R>::execute(handle);
-
-			let nonce_after = frame_system::Pallet::<R>::account_nonce(caller_account.clone());
-			if nonce_after > original_nonce {
-				let target = original_nonce + One::one();
-
-				if nonce_after != target {
-					frame_system::Account::<R>::mutate(caller_account, |acc| acc.nonce = target);
-				}
-			}
-
-			Some(dispatch_precompile_result)
+			Some(dispatch::<R>(handle))
 		} else if is_asset_address(address) {
 			Some(MultiCurrencyPrecompile::<R>::execute(handle))
 		} else if is_oracle_address(address) {
@@ -228,6 +212,50 @@ where
 			extra_cost: 0,
 		}
 	}
+}
+
+type PrecompileWeights<R> = crate::weights::evm_precompiles::HydraWeight<R>;
+
+/// frontier's default `Dispatch` decode depth
+const DISPATCH_DECODE_LIMIT: u32 = 8;
+
+fn dispatch<R>(handle: &mut impl PrecompileHandle) -> PrecompileResult
+where
+	R: pallet_evm::Config,
+	<R as frame_system::Config>::RuntimeCall: GetDispatchInfo + Decode,
+	pallet_evm_precompile_dispatch::Dispatch<R>: Precompile,
+{
+	// address mapping plus the two nonce reads around the dispatch
+	handle.record_cost(substrate::RuntimeHelper::<R>::db_read_gas_cost().saturating_mul(3))?;
+	let caller_account = R::AddressMapping::into_account_id(handle.context().caller);
+	let original_nonce = frame_system::Pallet::<R>::account_nonce(caller_account.clone());
+
+	let gas_before = handle.remaining_gas();
+	let result = pallet_evm_precompile_dispatch::Dispatch::<R>::execute(handle);
+	if result.is_ok() && handle.remaining_gas() == gas_before {
+		// frontier records no gas for calls that return `Pays::No`
+		let declared = <R as frame_system::Config>::RuntimeCall::decode_with_depth_limit(
+			DISPATCH_DECODE_LIMIT,
+			&mut handle.input(),
+		)
+		.map(|call| call.get_dispatch_info().total_weight())
+		.unwrap_or_default();
+		handle.record_cost(<R::GasWeightMapping as pallet_evm::GasWeightMapping>::weight_to_gas(
+			declared,
+		))?;
+	}
+
+	let nonce_after = frame_system::Pallet::<R>::account_nonce(caller_account.clone());
+	if nonce_after > original_nonce {
+		let target = original_nonce + One::one();
+
+		if nonce_after != target {
+			handle.record_cost(substrate::RuntimeHelper::<R>::db_write_gas_cost())?;
+			frame_system::Account::<R>::mutate(caller_account, |acc| acc.nonce = target);
+		}
+	}
+
+	result
 }
 
 // must list every address `execute` serves

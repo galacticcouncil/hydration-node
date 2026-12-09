@@ -22,6 +22,20 @@ pub type BalanceOf<T> =
 	<<T as pallet_evm::Config>::Currency as frame_support::traits::Currency<pallet_evm::AccountIdOf<T>>>::Balance;
 pub type NonceIdOf<T> = <<T as Config>::AccountProvider as AccountProvider>::Nonce;
 
+environmental::environmental!(nested_gas: u64);
+
+/// runs `f` and returns the gas used by every `Executor` call and view made inside it
+pub fn meter_nested_gas<R>(f: impl FnOnce() -> R) -> (R, u64) {
+	let mut used = 0u64;
+	let result = nested_gas::using(&mut used, f);
+	(result, used)
+}
+
+fn metered(result: CallResult) -> CallResult {
+	nested_gas::with(|used| *used = used.saturating_add(result.gas_used.try_into().unwrap_or(u64::MAX)));
+	result
+}
+
 pub struct Executor<R>(sp_std::marker::PhantomData<R>);
 
 impl<T> Executor<T>
@@ -93,7 +107,7 @@ where
 
 		frame_system::Account::<T>::mutate(source_account_id.clone(), |a| a.nonce = original_nonce);
 
-		match call_info_result {
+		metered(match call_info_result {
 			Ok(info) => {
 				log::trace!(target: "evm::executor", "Call executed - used gas {:?}", info.used_gas);
 				if extra_gas > 0 {
@@ -106,13 +120,13 @@ where
 						Err(_) => {
 							log::error!(target: "evm::executor", "Gas value too large to fit into u64");
 							let exit_reason = ExitReason::Error(ExitError::OutOfGas);
-							return CallResult {
+							return metered(CallResult {
 								exit_reason,
 								value: Vec::new(),
 								contract: context.contract,
 								gas_used: U256::from(gas_limit),
 								gas_limit: U256::from(gas_limit),
-							};
+							});
 						}
 					}
 				}
@@ -136,7 +150,7 @@ where
 					gas_limit: U256::from(gas_limit),
 				}
 			}
-		}
+		})
 	}
 
 	fn view(context: CallContext, data: Vec<u8>, gas: u64) -> CallResult {
@@ -184,6 +198,6 @@ where
 			log::trace!(target: "evm::executor", "Used extra gas -{extra_gas_used:?}");
 			pallet_dispatcher::Pallet::<T>::decrease_extra_gas(extra_gas_used);
 		}
-		result
+		metered(result)
 	}
 }

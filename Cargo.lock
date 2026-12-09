@@ -5915,6 +5915,7 @@ dependencies = [
  "cumulus-primitives-storage-weight-reclaim",
  "cumulus-primitives-timestamp",
  "cumulus-primitives-utility",
+ "environmental",
  "ethabi",
  "ethereum",
  "ethereum-types",

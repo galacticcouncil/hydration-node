@@ -19,7 +19,8 @@
 //                                          you may not use this file except in compliance with the License.
 //                                          http://www.apache.org/licenses/LICENSE-2.0
 
-use crate::evm::erc20_currency::Function;
+use crate::evm::erc20_currency::{Function, GAS_LIMIT, VIEW_GAS_LIMIT};
+use crate::evm::executor::meter_nested_gas;
 use crate::evm::precompiles::{revert, revert_custom_error};
 use crate::{
 	evm::{
@@ -36,12 +37,15 @@ use crate::{
 use codec::{Encode, EncodeLike};
 use ethabi::Token;
 use frame_support::traits::{ExistenceRequirement, IsType, OriginTrait};
+use frame_support::weights::Weight;
 use hydradx_traits::evm::{Erc20Encoding, InspectEvmAccounts};
-use hydradx_traits::registry::Inspect as InspectRegistry;
+use hydradx_traits::registry::{BoundErc20, Inspect as InspectRegistry};
 use orml_traits::{MultiCurrency as MultiCurrencyT, MultiCurrency};
+use pallet_currencies::WeightInfo as CurrenciesWeightInfo;
+use pallet_evm::ExitError;
 use pallet_evm::{AddressMapping, ExitRevert, Precompile, PrecompileFailure, PrecompileHandle, PrecompileResult};
 use primitive_types::{H160, U256};
-use primitives::{AssetId, Balance};
+use primitives::{constants::chain::CORE_ASSET_ID, AssetId, Balance};
 use sp_runtime::traits::Dispatchable;
 use sp_std::marker::PhantomData;
 
@@ -180,13 +184,15 @@ where
 	}
 
 	fn total_supply(asset_id: AssetId, handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		Self::charge_reads(handle, 1)?;
 
 		// Parse input
 		let input = handle.read_input()?;
 		input.expect_arguments(0)?;
 
-		let total_issuance = Currencies::total_issuance(asset_id);
+		let total_issuance = Self::with_nested_gas(handle, asset_id, VIEW_GAS_LIMIT, || {
+			Currencies::total_issuance(asset_id)
+		})?;
 
 		log::debug!(target: "evm", "multicurrency: totalSupply: {total_issuance:?}");
 
@@ -196,7 +202,8 @@ where
 	}
 
 	fn balance_of(asset_id: AssetId, handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		// account mapping and balance
+		Self::charge_reads(handle, 2)?;
 
 		// Parse input
 		let mut input = handle.read_input()?;
@@ -205,7 +212,9 @@ where
 		let owner: H160 = input.read::<Address>()?.into();
 		let who: Runtime::AccountId = ExtendedAddressMapping::into_account_id(owner).into(); //TODO: use pallet?
 
-		let free_balance = Currencies::free_balance(asset_id, &who);
+		let free_balance = Self::with_nested_gas(handle, asset_id, VIEW_GAS_LIMIT, || {
+			Currencies::free_balance(asset_id, &who)
+		})?;
 
 		log::debug!(target: "evm", "multicurrency: balanceOf: {free_balance:?}");
 
@@ -215,7 +224,9 @@ where
 	}
 
 	fn transfer(asset_id: AssetId, handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		// both account mappings
+		Self::charge_reads(handle, 2)?;
+		Self::charge_weight(handle, Self::transfer_weight(asset_id))?;
 
 		// Parse input
 		let mut input = handle.read_input()?;
@@ -229,13 +240,15 @@ where
 
 		log::debug!(target: "evm", "multicurrency: transfer from: {origin:?}, to: {to:?}, amount: {amount:?}");
 
-		<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::transfer(
-			asset_id,
-			&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(origin)),
-			&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(to)),
-			amount,
-			ExistenceRequirement::AllowDeath,
-		)
+		Self::with_nested_gas(handle, asset_id, GAS_LIMIT, || {
+			<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::transfer(
+				asset_id,
+				&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(origin)),
+				&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(to)),
+				amount,
+				ExistenceRequirement::AllowDeath,
+			)
+		})?
 		.map_err(|e| PrecompileFailure::Revert {
 			exit_status: ExitRevert::Reverted,
 			output: e.encode(),
@@ -245,7 +258,8 @@ where
 	}
 
 	fn allowance(asset_id: AssetId, handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		// approved-contract flag and allowance
+		Self::charge_reads(handle, 2)?;
 
 		// Parse input
 		let mut input = handle.read_input()?;
@@ -268,7 +282,8 @@ where
 	}
 
 	fn approve(asset_id: AssetId, handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		Self::charge_reads(handle, 1)?;
+		handle.record_cost(RuntimeHelper::<Runtime>::db_write_gas_cost())?;
 
 		let mut input = handle.read_input()?;
 		input.expect_arguments(2)?;
@@ -286,7 +301,9 @@ where
 	}
 
 	fn transfer_from(asset_id: AssetId, handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		// approved-contract flag, allowance and both account mappings
+		Self::charge_reads(handle, 4)?;
+		Self::charge_weight(handle, Self::transfer_weight(asset_id))?;
 
 		// Parse input
 		let mut input = handle.read_input()?;
@@ -313,6 +330,7 @@ where
 			// on `transferFrom`. We mirror that behavior: if `allowed == Balance::MAX`, we skip updating the
 			// stored allowance; otherwise we decrement by `amount`.
 			if allowed != Balance::MAX {
+				handle.record_cost(RuntimeHelper::<Runtime>::db_write_gas_cost())?;
 				pallet_evm_accounts::Pallet::<Runtime>::set_allowance(
 					asset_id.into(),
 					from,
@@ -327,13 +345,15 @@ where
 
 		log::debug!(target: "evm", "multicurrency: transferFrom from: {from:?}, to: {to:?}, amount: {amount:?}");
 
-		<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::transfer(
-			asset_id,
-			&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(from)),
-			&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(to)),
-			amount,
-			ExistenceRequirement::AllowDeath,
-		)
+		Self::with_nested_gas(handle, asset_id, GAS_LIMIT, || {
+			<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::transfer(
+				asset_id,
+				&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(from)),
+				&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(to)),
+				amount,
+				ExistenceRequirement::AllowDeath,
+			)
+		})?
 		.map_err(|e| PrecompileFailure::Revert {
 			exit_status: ExitRevert::Reverted,
 			output: e.encode(),
@@ -345,7 +365,9 @@ where
 	/// INttToken mint: only the NTT minter bound to the asset can call it. Over-limit mints take
 	/// the deposit's PostDeposit circuit-breaker path (reserve excess + lockdown), same as XCM.
 	fn mint(asset_id: AssetId, handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		// minter and account mapping
+		Self::charge_reads(handle, 2)?;
+		Self::charge_weight(handle, Self::update_balance_weight(asset_id))?;
 
 		// Parse input
 		let mut input = handle.read_input()?;
@@ -360,11 +382,13 @@ where
 
 		log::debug!(target: "evm", "multicurrency: mint to: {to:?}, amount: {amount:?}");
 
-		<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::deposit(
-			asset_id,
-			&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(to)),
-			amount,
-		)
+		Self::with_nested_gas(handle, asset_id, GAS_LIMIT, || {
+			<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::deposit(
+				asset_id,
+				&(<sp_runtime::AccountId32 as Into<Runtime::AccountId>>::into(to)),
+				amount,
+			)
+		})?
 		.map_err(|e| PrecompileFailure::Revert {
 			exit_status: ExitRevert::Reverted,
 			output: e.encode(),
@@ -375,7 +399,9 @@ where
 
 	/// INttToken burn: burns the caller's own balance; only the NTT minter can call it.
 	fn burn(asset_id: AssetId, handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		// minter, account mapping and balance
+		Self::charge_reads(handle, 3)?;
+		Self::charge_weight(handle, Self::update_balance_weight(asset_id))?;
 
 		// Parse input
 		let mut input = handle.read_input()?;
@@ -390,8 +416,9 @@ where
 			ExtendedAddressMapping::into_account_id(caller),
 		);
 
-		let balance =
-			<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::free_balance(asset_id, &from);
+		let balance = Self::with_nested_gas(handle, asset_id, VIEW_GAS_LIMIT, || {
+			<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::free_balance(asset_id, &from)
+		})?;
 		if balance < amount {
 			return Err(revert_custom_error(
 				"InsufficientBalance(uint256,uint256)",
@@ -401,18 +428,70 @@ where
 
 		log::debug!(target: "evm", "multicurrency: burn from: {from:?}, amount: {amount:?}");
 
-		<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::withdraw(
-			asset_id,
-			&from,
-			amount,
-			ExistenceRequirement::AllowDeath,
-		)
+		Self::with_nested_gas(handle, asset_id, GAS_LIMIT, || {
+			<pallet_currencies::Pallet<Runtime> as MultiCurrency<Runtime::AccountId>>::withdraw(
+				asset_id,
+				&from,
+				amount,
+				ExistenceRequirement::AllowDeath,
+			)
+		})?
 		.map_err(|e| PrecompileFailure::Revert {
 			exit_status: ExitRevert::Reverted,
 			output: e.encode(),
 		})?;
 
 		Ok(succeed(EvmDataWriter::new().build()))
+	}
+
+	fn charge_reads(handle: &mut impl PrecompileHandle, reads: u64) -> Result<(), PrecompileFailure> {
+		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost().saturating_mul(reads))?;
+		Ok(())
+	}
+
+	fn charge_weight(handle: &mut impl PrecompileHandle, weight: Weight) -> Result<(), PrecompileFailure> {
+		RuntimeHelper::<Runtime>::record_weight(handle, weight)?;
+		Ok(())
+	}
+
+	fn transfer_weight(asset_id: AssetId) -> Weight {
+		if asset_id == CORE_ASSET_ID {
+			<Runtime as pallet_currencies::Config>::WeightInfo::transfer_native_currency()
+		} else {
+			<Runtime as pallet_currencies::Config>::WeightInfo::transfer_non_native_currency()
+		}
+	}
+
+	fn update_balance_weight(asset_id: AssetId) -> Weight {
+		if asset_id == CORE_ASSET_ID {
+			<Runtime as pallet_currencies::Config>::WeightInfo::update_balance_native_currency_creating()
+		} else {
+			<Runtime as pallet_currencies::Config>::WeightInfo::update_balance_non_native_currency()
+		}
+	}
+
+	/// runs `f` and charges the gas of the nested evm calls it makes for an erc20-bound asset
+	fn with_nested_gas<T>(
+		handle: &mut impl PrecompileHandle,
+		asset_id: AssetId,
+		gas_limit: u64,
+		f: impl FnOnce() -> T,
+	) -> Result<T, PrecompileFailure> {
+		if asset_id != CORE_ASSET_ID {
+			// asset kind and location behind the contract lookup
+			Self::charge_reads(handle, 2)?;
+			// nested calls carry their own gas limit, so make sure the caller could pay all of it
+			if <crate::AssetRegistry as BoundErc20>::contract_address(asset_id).is_some()
+				&& handle.remaining_gas() < gas_limit
+			{
+				return Err(PrecompileFailure::Error {
+					exit_status: ExitError::OutOfGas,
+				});
+			}
+		}
+		let (result, nested_gas) = meter_nested_gas(f);
+		handle.record_cost(nested_gas)?;
+		Ok(result)
 	}
 
 	fn ensure_ntt_minter(asset_id: AssetId, caller: H160) -> Result<(), PrecompileFailure> {

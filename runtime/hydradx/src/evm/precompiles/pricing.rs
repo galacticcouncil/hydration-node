@@ -24,32 +24,115 @@ use frame_support::{traits::Get, weights::Weight};
 use pallet_evm::{Precompile, PrecompileHandle, PrecompileResult};
 
 const MAX_LEN: usize = 1024;
+const BN128_ADD_GAS: u64 = 150;
+const BN128_MUL_GAS: u64 = 6_000;
+const BN128_PAIRING_BASE_GAS: u64 = 45_000;
+const BN128_PAIRING_PER_PAIR_GAS: u64 = 34_000;
+const BN128_PAIR_LEN: usize = 192;
+const BLAKE2F_INPUT_LEN: usize = 213;
 
-/// Benchmarked weight of an odd-modulus modexp with a 1024-byte base, by modulus length in bytes.
-/// `e` is the number of 32-bit exponent limbs beyond the first.
+/// benchmarked weights of the precompiles whose ethereum gas price does not cover their wasm cost
 pub trait WeightInfo {
+	/// odd modulus with a 1024-byte base; `e` is the number of 32-bit exponent limbs beyond the first
 	fn modexp_odd_32(e: u32) -> Weight;
 	fn modexp_odd_128(e: u32) -> Weight;
 	fn modexp_odd_256(e: u32) -> Weight;
 	fn modexp_odd_512(e: u32) -> Weight;
 	fn modexp_odd_1024(e: u32) -> Weight;
+	fn bn128_add() -> Weight;
+	fn bn128_mul() -> Weight;
+	fn bn128_pairing(n: u32) -> Weight;
+	fn blake2f(r: u32) -> Weight;
 }
 
-/// Frontier's modexp, charged at least the benchmarked weight for odd moduli longer than 32 bytes.
+/// frontier's modexp, charged at least the benchmarked weight for odd moduli longer than 32 bytes
 pub struct Modexp<R, W>(PhantomData<(R, W)>);
 
 impl<R: pallet_evm::Config, W: WeightInfo> Modexp<R, W> {
 	pub fn execute(handle: &mut impl PrecompileHandle) -> PrecompileResult {
-		let surcharge = surcharge::<W>(handle.input(), R::WeightPerGas::get().ref_time());
-		if surcharge > 0 {
-			handle.record_cost(surcharge)?;
-		}
+		record(handle, modexp_surcharge::<W>(handle.input(), weight_per_gas::<R>()))?;
 		pallet_evm_precompile_modexp::Modexp::execute(handle)
 	}
 }
 
-/// Gas to charge on top of frontier's EIP-7883 price so the total covers the benchmarked weight.
-fn surcharge<W: WeightInfo>(input: &[u8], weight_per_gas: u64) -> u64 {
+pub struct Bn128Add<R, W>(PhantomData<(R, W)>);
+
+impl<R: pallet_evm::Config, W: WeightInfo> Bn128Add<R, W> {
+	pub fn execute(handle: &mut impl PrecompileHandle) -> PrecompileResult {
+		record(handle, surcharge(W::bn128_add(), weight_per_gas::<R>(), BN128_ADD_GAS))?;
+		pallet_evm_precompile_bn128::Bn128Add::execute(handle)
+	}
+}
+
+pub struct Bn128Mul<R, W>(PhantomData<(R, W)>);
+
+impl<R: pallet_evm::Config, W: WeightInfo> Bn128Mul<R, W> {
+	pub fn execute(handle: &mut impl PrecompileHandle) -> PrecompileResult {
+		record(handle, surcharge(W::bn128_mul(), weight_per_gas::<R>(), BN128_MUL_GAS))?;
+		pallet_evm_precompile_bn128::Bn128Mul::execute(handle)
+	}
+}
+
+pub struct Bn128Pairing<R, W>(PhantomData<(R, W)>);
+
+impl<R: pallet_evm::Config, W: WeightInfo> Bn128Pairing<R, W> {
+	pub fn execute(handle: &mut impl PrecompileHandle) -> PrecompileResult {
+		record(
+			handle,
+			pairing_surcharge::<W>(handle.input().len(), weight_per_gas::<R>()),
+		)?;
+		pallet_evm_precompile_bn128::Bn128Pairing::execute(handle)
+	}
+}
+
+pub struct Blake2F<R, W>(PhantomData<(R, W)>);
+
+impl<R: pallet_evm::Config, W: WeightInfo> Blake2F<R, W> {
+	pub fn execute(handle: &mut impl PrecompileHandle) -> PrecompileResult {
+		record(handle, blake2f_surcharge::<W>(handle.input(), weight_per_gas::<R>()))?;
+		pallet_evm_precompile_blake2::Blake2F::execute(handle)
+	}
+}
+
+fn weight_per_gas<R: pallet_evm::Config>() -> u64 {
+	R::WeightPerGas::get().ref_time()
+}
+
+fn record(handle: &mut impl PrecompileHandle, surcharge: u64) -> Result<(), pallet_evm::PrecompileFailure> {
+	if surcharge > 0 {
+		handle.record_cost(surcharge)?;
+	}
+	Ok(())
+}
+
+/// gas to add on top of frontier's `frontier_gas` so the total covers `weight`
+fn surcharge(weight: Weight, weight_per_gas: u64, frontier_gas: u64) -> u64 {
+	if weight_per_gas == 0 {
+		return 0;
+	}
+	weight.ref_time().div_ceil(weight_per_gas).saturating_sub(frontier_gas)
+}
+
+/// empty and malformed inputs never reach the pairing, so they keep frontier's price
+fn pairing_surcharge<W: WeightInfo>(input_len: usize, weight_per_gas: u64) -> u64 {
+	if input_len == 0 || input_len % BN128_PAIR_LEN != 0 {
+		return 0;
+	}
+	let pairs = (input_len / BN128_PAIR_LEN) as u64;
+	let frontier_gas = BN128_PAIRING_BASE_GAS.saturating_add(BN128_PAIRING_PER_PAIR_GAS.saturating_mul(pairs));
+	surcharge(W::bn128_pairing(pairs as u32), weight_per_gas, frontier_gas)
+}
+
+fn blake2f_surcharge<W: WeightInfo>(input: &[u8], weight_per_gas: u64) -> u64 {
+	if input.len() != BLAKE2F_INPUT_LEN {
+		return 0;
+	}
+	let rounds = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
+	surcharge(W::blake2f(rounds), weight_per_gas, u64::from(rounds))
+}
+
+/// gas to add on top of frontier's eip-7883 price so an odd modulus covers the benchmarked weight
+fn modexp_surcharge<W: WeightInfo>(input: &[u8], weight_per_gas: u64) -> u64 {
 	let (Some(base_len), Some(exp_len), Some(mod_len)) = (read_len(input, 0), read_len(input, 32), read_len(input, 64))
 	else {
 		return 0;
@@ -70,7 +153,7 @@ fn surcharge<W: WeightInfo>(input: &[u8], weight_per_gas: u64) -> u64 {
 	floor.saturating_sub(eip7883_gas(base_len, exp_len, mod_len, exp_bits, head_bits))
 }
 
-/// Frontier's price for an odd modulus.
+/// frontier's price for an odd modulus
 fn eip7883_gas(base_len: usize, exp_len: usize, mod_len: usize, exp_bits: u64, head_bits: u64) -> u64 {
 	let max_len = base_len.max(mod_len) as u64;
 	let complexity = if max_len <= 32 {
@@ -86,7 +169,7 @@ fn eip7883_gas(base_len: usize, exp_len: usize, mod_len: usize, exp_bits: u64, h
 	complexity.saturating_mul(iterations.max(1)).max(500)
 }
 
-/// Benchmarked ref time, interpolated linearly in modulus length counted in 32-bit limbs.
+/// benchmarked ref time, interpolated linearly in modulus length counted in 32-bit limbs
 fn odd_modulus_weight<W: WeightInfo>(mod_len: u32, exp_limbs: u32) -> u64 {
 	let anchors: [(u32, fn(u32) -> Weight); 5] = [
 		(8, W::modexp_odd_32),
@@ -155,10 +238,22 @@ mod tests {
 		fn modexp_odd_1024(e: u32) -> Weight {
 			Weight::from_parts(10_891_318_984 + 8_134_784_437 * u64::from(e), 0)
 		}
+		fn bn128_add() -> Weight {
+			Weight::from_parts(16_528_000, 0)
+		}
+		fn bn128_mul() -> Weight {
+			Weight::from_parts(992_530_000, 0)
+		}
+		fn bn128_pairing(n: u32) -> Weight {
+			Weight::from_parts(4_753_150_211 + 6_007_793_645 * u64::from(n), 0)
+		}
+		fn blake2f(r: u32) -> Weight {
+			Weight::from_parts(1_480_121 + 29_667 * u64::from(r), 0)
+		}
 	}
 
 	fn charge(input: &[u8]) -> u64 {
-		surcharge::<TestWeights>(input, WEIGHT_PER_GAS)
+		modexp_surcharge::<TestWeights>(input, WEIGHT_PER_GAS)
 	}
 
 	fn input(base_len: usize, exp: &[u8], mod_len: usize, odd: bool) -> Vec<u8> {
@@ -268,5 +363,41 @@ mod tests {
 		for mod_len in 33..=1024 {
 			assert!(odd_modulus_weight::<TestWeights>(mod_len, 1) >= odd_modulus_weight::<TestWeights>(mod_len - 1, 1));
 		}
+	}
+
+	#[test]
+	fn bn128_surcharges_cover_benchmarked_weight() {
+		assert_eq!(
+			surcharge(TestWeights::bn128_add(), WEIGHT_PER_GAS, BN128_ADD_GAS),
+			662 - 150
+		);
+		assert_eq!(
+			surcharge(TestWeights::bn128_mul(), WEIGHT_PER_GAS, BN128_MUL_GAS),
+			39_702 - 6_000
+		);
+		assert_eq!(pairing_surcharge::<TestWeights>(192, WEIGHT_PER_GAS), 430_438 - 79_000);
+		assert_eq!(
+			pairing_surcharge::<TestWeights>(2 * 192, WEIGHT_PER_GAS),
+			670_750 - 113_000
+		);
+		assert_eq!(pairing_surcharge::<TestWeights>(0, WEIGHT_PER_GAS), 0);
+		assert_eq!(pairing_surcharge::<TestWeights>(191, WEIGHT_PER_GAS), 0);
+		assert_eq!(
+			surcharge(Weight::from_parts(1_000, 0), WEIGHT_PER_GAS, BN128_ADD_GAS),
+			0
+		);
+	}
+
+	#[test]
+	fn blake2f_surcharge_reads_rounds() {
+		let mut input = [0u8; BLAKE2F_INPUT_LEN];
+		input[..4].copy_from_slice(&1_000_000u32.to_be_bytes());
+		assert_eq!(
+			blake2f_surcharge::<TestWeights>(&input, WEIGHT_PER_GAS),
+			1_186_740 - 1_000_000
+		);
+		input[..4].copy_from_slice(&12u32.to_be_bytes());
+		assert_eq!(blake2f_surcharge::<TestWeights>(&input, WEIGHT_PER_GAS), 74 - 12);
+		assert_eq!(blake2f_surcharge::<TestWeights>(&input[..212], WEIGHT_PER_GAS), 0);
 	}
 }

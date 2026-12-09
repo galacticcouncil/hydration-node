@@ -21,6 +21,7 @@ smallvec = { workspace = true }
 log = { workspace = true }
 num_enum = { workspace = true, default-features = false }
 evm = { workspace = true, features = ["with-codec"] }
+environmental = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-sol-types = { workspace = true }
 
@@ -377,6 +378,7 @@ std = [
     "pallet-evm-precompile-dispatch/std",
     "pallet-evm-precompile-simple/std",
     "pallet-evm-precompile-modexp/std",
+    "environmental/std",
     "pallet-evm-precompile-bn128/std",
     "pallet-evm-precompile-blake2/std",
     "pallet-evm-precompile-call-permit/std",

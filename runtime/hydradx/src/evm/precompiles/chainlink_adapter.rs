@@ -102,6 +102,13 @@ where
 	<Runtime as frame_system::Config>::AccountId:
 		From<sp_runtime::AccountId32> + IsType<sp_runtime::AccountId32> + AsRef<[u8; 32]>,
 {
+	fn charge_oracle_entries(handle: &mut impl PrecompileHandle, entries: u64) -> Result<(), PrecompileFailure> {
+		let weight = <<Runtime as pallet_ema_oracle::Config>::WeightInfo as pallet_ema_oracle::WeightInfo>::get_entry()
+			.saturating_mul(entries);
+		RuntimeHelper::<Runtime>::record_weight(handle, weight)?;
+		Ok(())
+	}
+
 	/// If `source` is empty, the route is obtained from the Router pallet and final price calculated by multiplication.
 	/// Oracle prices for omnipool are quoted by LRNA, so in the case that the Omnipool is specified as a source,
 	/// two prices (one for Asset_A/LRNA and second one for Asset_B/LRNA) are fetched and one final price is calculated from them.
@@ -113,7 +120,8 @@ where
 		source: Source,
 		handle: &mut impl PrecompileHandle,
 	) -> PrecompileResult {
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		// decimals of both assets
+		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost().saturating_mul(2))?;
 
 		// Parse input
 		let input = handle.read_input()?;
@@ -121,10 +129,13 @@ where
 
 		// In case of empty source, we retrieve onchain route
 		let price = if source == EMPTY_SOURCE {
+			handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
 			let route = Router::get_route(AssetPair {
 				asset_in: asset_id_a,
 				asset_out: asset_id_b,
 			});
+			// an omnipool hop reads two entries, any other hop one
+			Self::charge_oracle_entries(handle, 2 * route.len() as u64)?;
 			let price = OraclePriceProvider::<AssetId, EmaOracle, LRNA>::price(&route, period).ok_or(
 				PrecompileFailure::Error {
 					exit_status: pallet_evm::ExitError::Other("Price not available".into()),
@@ -136,6 +147,7 @@ where
 		}
 		// special case: all Omnipool prices are quoted with LRNA asset
 		else if source == OMNIPOOL_SOURCE {
+			Self::charge_oracle_entries(handle, 2)?;
 			let (asset_a_price, _block_number) =
 				<pallet_ema_oracle::Pallet<Runtime>>::get_price(asset_id_a, LRNA::get(), period, source).map_err(
 					|_| PrecompileFailure::Error {
@@ -161,9 +173,11 @@ where
 		}
 		// pallet-gigahdx floors the rate at 1.0 so AAVE never sees a sub-1 reading.
 		else if source == GIGAHDX_SOURCE {
+			handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost().saturating_mul(3))?;
 			let rate = pallet_gigahdx::Pallet::<Runtime>::exchange_rate();
 			Price { n: rate.n, d: rate.d }
 		} else {
+			Self::charge_oracle_entries(handle, 1)?;
 			let (price, _block_number) = <pallet_ema_oracle::Pallet<Runtime>>::get_price(
 				asset_id_a, asset_id_b, period, source,
 			)
