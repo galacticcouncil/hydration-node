@@ -169,9 +169,12 @@ fn eip7883_gas(base_len: usize, exp_len: usize, mod_len: usize, exp_bits: u64, h
 	complexity.saturating_mul(iterations.max(1)).max(500)
 }
 
+/// modulus length in 32-bit limbs and the benchmark measured at it
+type Anchor = (u32, fn(u32) -> Weight);
+
 /// benchmarked ref time, interpolated linearly in modulus length counted in 32-bit limbs
 fn odd_modulus_weight<W: WeightInfo>(mod_len: u32, exp_limbs: u32) -> u64 {
-	let anchors: [(u32, fn(u32) -> Weight); 5] = [
+	let anchors: [Anchor; 5] = [
 		(8, W::modexp_odd_32),
 		(32, W::modexp_odd_128),
 		(64, W::modexp_odd_256),

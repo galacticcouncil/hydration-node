@@ -222,12 +222,15 @@ const DISPATCH_DECODE_LIMIT: u32 = 8;
 fn dispatch<R>(handle: &mut impl PrecompileHandle) -> PrecompileResult
 where
 	R: pallet_evm::Config,
+	R::AddressMapping: AddressMapping<<R as frame_system::Config>::AccountId>,
 	<R as frame_system::Config>::RuntimeCall: GetDispatchInfo + Decode,
 	pallet_evm_precompile_dispatch::Dispatch<R>: Precompile,
 {
 	// address mapping plus the two nonce reads around the dispatch
 	handle.record_cost(substrate::RuntimeHelper::<R>::db_read_gas_cost().saturating_mul(3))?;
-	let caller_account = R::AddressMapping::into_account_id(handle.context().caller);
+	let caller_account = <R::AddressMapping as AddressMapping<<R as frame_system::Config>::AccountId>>::into_account_id(
+		handle.context().caller,
+	);
 	let original_nonce = frame_system::Pallet::<R>::account_nonce(caller_account.clone());
 
 	let gas_before = handle.remaining_gas();
