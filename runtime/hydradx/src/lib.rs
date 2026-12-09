@@ -36,6 +36,7 @@ mod assets;
 pub mod check_nonzero_sender;
 pub mod circuit_breaker;
 pub mod evm;
+pub use evm::precompiles::modexp as evm_precompile_modexp;
 pub mod gigahdx;
 pub mod governance;
 mod helpers;
@@ -396,6 +397,7 @@ mod benches {
 		[pallet_intent, benchmarking::intent::Benchmark]
 		[pallet_lazy_executor, benchmarking::lazy_executor::Benchmark]
 		[pallet_ice, benchmarking::ice::Benchmark]
+		[evm_precompile_modexp, benchmarking::modexp::Benchmark]
 	);
 }
 

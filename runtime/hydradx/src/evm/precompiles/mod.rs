@@ -34,7 +34,6 @@ use pallet_evm::{
 };
 use pallet_evm_precompile_blake2::Blake2F;
 use pallet_evm_precompile_bn128::{Bn128Add, Bn128Mul, Bn128Pairing};
-use pallet_evm_precompile_modexp::Modexp;
 use pallet_evm_precompile_simple::{ECRecover, Identity, Ripemd160, Sha256};
 use sp_runtime::traits::{Dispatchable, One};
 
@@ -50,6 +49,7 @@ pub mod chainlink_adapter;
 pub mod costs;
 pub mod erc20_mapping;
 pub mod handle;
+pub mod modexp;
 pub mod multicurrency;
 pub mod substrate;
 
@@ -174,7 +174,7 @@ where
 		} else if address == IDENTITY {
 			Some(Identity::execute(handle))
 		} else if address == MODEXP {
-			Some(Modexp::execute(handle))
+			Some(modexp::Modexp::<R, crate::weights::evm_precompile_modexp::HydraWeight<R>>::execute(handle))
 		} else if address == BN_ADD {
 			Some(Bn128Add::execute(handle))
 		} else if address == BN_MUL {

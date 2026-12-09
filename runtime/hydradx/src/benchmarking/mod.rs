@@ -14,6 +14,7 @@ pub mod route_executor;
 pub mod ice;
 pub mod intent;
 pub mod lazy_executor;
+pub mod modexp;
 pub mod tokens;
 pub mod vesting;
 pub mod xyk;
