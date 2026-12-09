@@ -5899,7 +5899,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx-runtime"
-version = "464.0.0"
+version = "465.0.0"
 dependencies = [
  "alloy-primitives 0.7.7",
  "alloy-sol-types 0.7.7",
@@ -9761,7 +9761,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-evm-precompile-lock-manager"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "fp-evm",
  "frame-support",
@@ -14213,7 +14213,7 @@ checksum = "48fd7bd8a6377e15ad9d42a8ec25371b94ddc67abe7c8b9127bec79bebaaae18"
 
 [[package]]
 name = "runtime-integration-tests"
-version = "1.130.2"
+version = "1.130.3"
 dependencies = [
  "amm-simulator",
  "cerebro-core",
