@@ -164,7 +164,7 @@ version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f70d83b765fdc080dbcd4f4db70d8d23fe4761f2f02ebfa9146b833900634b4"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "bytes",
 ]
 
@@ -249,7 +249,7 @@ checksum = "4436e0292ab1bb631b42973c61205e704475fe8126af845c8d923c0996328127"
 
 [[package]]
 name = "amm-simulator"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "ethabi",
  "evm",
@@ -612,7 +612,7 @@ dependencies = [
  "ark-ff-macros 0.5.0",
  "ark-serialize 0.5.0",
  "ark-std 0.5.0",
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "digest 0.10.7",
  "educe",
  "itertools 0.13.0",
@@ -800,7 +800,7 @@ checksum = "3f4d068aaf107ebcd7dfb52bc748f8030e0fc930ac8e360146ca54c1203088f7"
 dependencies = [
  "ark-serialize-derive 0.5.0",
  "ark-std 0.5.0",
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "digest 0.10.7",
  "num-bigint",
  "rayon",
@@ -951,9 +951,9 @@ dependencies = [
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "asn1-rs"
@@ -1463,7 +1463,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23285ad32269793932e830392f2fe2f83e26488fd3ec778883a93c8323735780"
 dependencies = [
  "arrayref",
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "constant_time_eq 0.3.1",
 ]
 
@@ -1474,7 +1474,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8ee0c1824c4dea5b5f81736aff91bae041d2c07ee1192bec91054e10e3e601e"
 dependencies = [
  "arrayref",
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "cc",
  "cfg-if",
  "constant_time_eq 0.3.1",
@@ -1540,9 +1540,9 @@ dependencies = [
 
 [[package]]
 name = "bounded-collections"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dee8eddd066a8825ec5570528e6880471210fd5d88cb6abbe1cfdd51ca249c33"
+checksum = "9925fbf573449ebca0338fb4fb2b674a2955455769ced4ca1b79bc79eafc47c9"
 dependencies = [
  "jam-codec",
  "log",
@@ -2385,9 +2385,9 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crc32fast"
-version = "1.5.5"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -4154,7 +4154,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "139834ddba373bbdd213dffe02c8d110508dcf1726c2be27e8d1f7d7e1856418"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "auto_impl",
  "bytes",
 ]
@@ -4165,7 +4165,7 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce8dba4714ef14b8274c371879b175aa55b16b30f269663f19d576f380018dc4"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "auto_impl",
  "bytes",
 ]
@@ -4413,9 +4413,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "fixed"
@@ -5520,7 +5520,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5313b072ce3c597065a808dbf612c4c8e8590bdbf8b579508bf7a762c5eae6cd"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
 ]
 
 [[package]]
@@ -5749,7 +5749,7 @@ dependencies = [
 
 [[package]]
 name = "hydra-dx-math"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "approx",
  "criterion",
@@ -5771,7 +5771,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx"
-version = "17.6.0"
+version = "17.7.0"
 dependencies = [
  "amm-simulator",
  "async-trait",
@@ -5937,7 +5937,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx-runtime"
-version = "462.0.0"
+version = "464.0.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -6262,7 +6262,7 @@ dependencies = [
 
 [[package]]
 name = "ice-solver-bench"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "amm-simulator",
  "criterion",
@@ -6293,7 +6293,7 @@ dependencies = [
 
 [[package]]
 name = "ice-support"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "frame-support",
  "hydra-dx-math",
@@ -6710,7 +6710,7 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28bea45000fdcf0e396813dc40f62e25c4db84d7d83954f0a712f93844217055"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "bitvec",
  "byte-slice-cast",
  "const_format",
@@ -7198,7 +7198,7 @@ version = "0.46.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ced237d0bd84bbebb7c2cad4c073160dacb4fe40534963c32ed6d4c6bb7702a3"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "asynchronous-codec 0.7.0",
  "bytes",
  "either",
@@ -7999,7 +7999,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "daa3eb39495d8e2e2947a1d862852c90cc6a4a8845f8b41c8829cb9fcc047f4a"
 dependencies = [
  "arrayref",
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "bitflags 1.3.2",
  "blake2 0.10.6",
  "c2-chacha",
@@ -8505,7 +8505,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a652d9771a63711fd3c3deb670acfbe5c30a4072e664d7a3bf5a9e1056ac72c3"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "itoa",
 ]
 
@@ -10053,7 +10053,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-ice"
-version = "1.15.1"
+version = "1.15.2"
 dependencies = [
  "amm-simulator",
  "frame-benchmarking",
@@ -10148,7 +10148,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-intent"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -10499,7 +10499,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-omnipool"
-version = "7.6.0"
+version = "7.7.0"
 dependencies = [
  "bitflags 1.3.2",
  "frame-benchmarking",
@@ -11454,7 +11454,7 @@ version = "3.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "799781ae679d79a948e13d4824a40970bfa500058d245760dd857301059810fa"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "bitvec",
  "byte-slice-cast",
  "bytes",
@@ -11583,7 +11583,7 @@ dependencies = [
 
 [[package]]
 name = "pepl-worker"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "amm-simulator",
  "clap",
@@ -11598,6 +11598,7 @@ dependencies = [
  "futures",
  "hex",
  "hex-literal",
+ "hydra-dx-math",
  "hydradx-runtime",
  "hydradx-traits",
  "hyper 0.14.31",
@@ -11609,6 +11610,7 @@ dependencies = [
  "pallet-ice-runtime-api",
  "pallet-liquidation",
  "pallet-omnipool",
+ "pallet-stableswap",
  "parity-scale-codec",
  "pepl-worker-support",
  "pretty_assertions",
@@ -14266,7 +14268,7 @@ checksum = "48fd7bd8a6377e15ad9d42a8ec25371b94ddc67abe7c8b9127bec79bebaaae18"
 
 [[package]]
 name = "runtime-integration-tests"
-version = "1.129.0"
+version = "1.130.2"
 dependencies = [
  "amm-simulator",
  "cerebro-core",
@@ -15262,7 +15264,7 @@ version = "0.26.0"
 source = "git+https://github.com/galacticcouncil/polkadot-sdk?branch=polkadot-stable2603-4-patch#126158ffb124a73af4e2319985bbe9a329f6ee2e"
 dependencies = [
  "array-bytes 6.2.2",
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "blake2 0.10.6",
  "bytes",
  "futures",
@@ -16061,12 +16063,9 @@ dependencies = [
 
 [[package]]
 name = "schannel"
-version = "0.1.30"
+version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
-dependencies = [
- "windows-sys 0.61.2",
-]
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "schnellru"
@@ -16087,7 +16086,7 @@ checksum = "8de18f6d8ba0aad7045f5feae07ec29899c1112584a38509a84ad7b04451eaa0"
 dependencies = [
  "aead",
  "arrayref",
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "curve25519-dalek",
  "getrandom_or_panic",
  "merlin",
@@ -16692,7 +16691,7 @@ version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e16e5723359f0048bf64bfdfba64e5732a56847d42c4fd3fe56f18280c813413"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "async-lock",
  "atomic-take",
  "base64",
@@ -18809,9 +18808,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.6+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6769c452d71ba30696c6b37770c439a9cc9110f47f7d5cdbeda79840ef5ea31"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow 1.0.5",
 ]
@@ -19526,7 +19525,7 @@ version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a19af97fcb96045dd1d6b4d23e2b4abdbbe81723dbc5c9f016eb52145b320063"
 dependencies = [
- "arrayvec 0.7.8",
+ "arrayvec 0.7.9",
  "multi-stash",
  "smallvec",
  "spin 0.9.8",
@@ -19693,7 +19692,7 @@ dependencies = [
  "sha2 0.10.9",
  "toml 0.8.23",
  "windows-sys 0.59.0",
- "zstd 0.13.5",
+ "zstd 0.13.6",
 ]
 
 [[package]]
@@ -20936,11 +20935,11 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.13.5"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50adf04cf3ec914b0b9905c9dde90c80fe74bfd701e331fc80a39c512c525278"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
 dependencies = [
- "zstd-safe 7.4.1",
+ "zstd-safe 7.4.2",
 ]
 
 [[package]]
@@ -20955,18 +20954,18 @@ dependencies = [
 
 [[package]]
 name = "zstd-safe"
-version = "7.4.1"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "498d94ad68720c89b4fbe41b9090850651e68cb2dd9210ce7ffbff3a94653819"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.3+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f729a06d0257428fd9d997ac8db7e1407bd0262ab016b085b36bc52957c0052d"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

@@ -79,6 +79,18 @@ pub use weights::WeightInfo;
 pub type NamedReserveIdentifier = [u8; 8];
 pub const NAMED_RESERVE_ID: [u8; 8] = *b"ICE_int#";
 
+/// How much of `who`'s reserved `asset` can leave the account. A balance lock can pin a
+/// reserve, and settlement cannot move the pinned part.
+pub trait MovableReserve<AccountId> {
+	fn movable_reserve(asset: AssetId, who: &AccountId) -> Balance;
+}
+
+impl<AccountId> MovableReserve<AccountId> for () {
+	fn movable_reserve(_asset: AssetId, _who: &AccountId) -> Balance {
+		Balance::MAX
+	}
+}
+
 /// Solver-facing intent set: the eligible intents, plus the admission floor for
 /// each intent whose enforced minimum output differs from its own `amount_out`.
 pub type SolverIntents = (Vec<(IntentId, Intent)>, Vec<(IntentId, Balance)>);
@@ -132,6 +144,9 @@ pub mod pallet {
 
 		/// Asset registry handler
 		type RegistryHandler: Inspect<AssetId = AssetId>;
+
+		/// Reserved balance settlement can move out of an account.
+		type MovableReserve: MovableReserve<Self::AccountId>;
 
 		/// Asset Id of hub asset
 		#[pallet::constant]
@@ -792,6 +807,7 @@ impl<T: Config> Pallet<T> {
 				}
 			})
 			.collect();
+		Self::withhold_pinned_reserves(&mut intents);
 		if !conditional.is_empty() {
 			Self::apply_conditional_offers(&mut intents, &conditional);
 		}
@@ -803,6 +819,35 @@ impl<T: Config> Pallet<T> {
 			.collect();
 		let intents = intents.into_iter().map(|(id, intent, _)| (id, intent)).collect();
 		(intents, limits)
+	}
+
+	/// Settlement moves each intent's input out of its owner's reserve, and one short move fails
+	/// the whole strict solution. An intent whose reserve is pinned is withheld; an owner's older
+	/// intents draw on the movable part first.
+	fn withhold_pinned_reserves(intents: &mut Vec<SolverEntry>) {
+		let mut movable: BTreeMap<(T::AccountId, AssetId), Balance> = BTreeMap::new();
+		intents.sort_by_key(|(id, _, _)| *id);
+		intents.retain(|(id, intent, _)| {
+			let IntentData::Swap(swap) = &intent.data else {
+				return true;
+			};
+			let Some(owner) = IntentOwner::<T>::get(id) else {
+				return false;
+			};
+			let left = movable
+				.entry((owner.clone(), swap.asset_in))
+				.or_insert_with(|| T::MovableReserve::movable_reserve(swap.asset_in, &owner));
+			match left.checked_sub(swap.remaining()) {
+				Some(rest) => {
+					*left = rest;
+					true
+				}
+				None => {
+					log::debug!(target: OCW_LOG_TARGET, "{LOG_PREFIX:?}: solver_intents(), intent {id:?} withheld: reserve is pinned (movable: {left}, required: {})", swap.remaining());
+					false
+				}
+			}
+		});
 	}
 
 	/// Withholds (or, for `CappedPartial`, caps the offered remaining of) every conditional

@@ -33,6 +33,7 @@ pub mod migrations;
 pub mod weights;
 
 mod assets;
+pub mod check_nonzero_sender;
 pub mod circuit_breaker;
 pub mod evm;
 pub mod gigahdx;
@@ -133,7 +134,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: Cow::Borrowed("hydradx"),
 	impl_name: Cow::Borrowed("hydradx"),
 	authoring_version: 1,
-	spec_version: 462,
+	spec_version: 464,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
 	transaction_version: 1,
@@ -278,7 +279,7 @@ pub type SignedBlock = generic::SignedBlock<Block>;
 pub type BlockId = generic::BlockId<Block>;
 
 pub type InnerSignedExtra = (
-	frame_system::CheckNonZeroSender<Runtime>,
+	check_nonzero_sender::CheckNonZeroSender<Runtime>,
 	frame_system::CheckSpecVersion<Runtime>,
 	frame_system::CheckTxVersion<Runtime>,
 	frame_system::CheckGenesis<Runtime>,

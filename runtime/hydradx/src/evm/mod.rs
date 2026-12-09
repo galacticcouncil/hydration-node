@@ -147,6 +147,10 @@ where
 	type Success = AccountId32;
 
 	fn try_address_origin(address: &sp_core::H160, origin: OuterOrigin) -> Result<AccountId32, OuterOrigin> {
+		if address.is_zero() {
+			return Err(origin);
+		}
+
 		origin.into().and_then(|o| match o {
 			RawOrigin::Signed(who)
 				if who == M::truncated_account_id(*address)
@@ -156,6 +160,46 @@ where
 			}
 			r => Err(OuterOrigin::from(r)),
 		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::RuntimeOrigin;
+	use sp_core::H160;
+
+	#[test]
+	fn ensure_address_truncated_should_reject_origin_when_evm_address_is_zero() {
+		let mut signer = [0u8; 32];
+		signer[31] = 0x80;
+		let origin = RuntimeOrigin::signed(AccountId32::new(signer));
+
+		assert!(EnsureAddressTruncated::<EvmAccounts<Runtime>>::try_address_origin(&H160::zero(), origin).is_err());
+	}
+
+	#[test]
+	fn ensure_address_truncated_should_accept_origin_when_non_zero_prefix_matches() {
+		let address = H160::from_low_u64_be(1);
+		let mut signer = [0u8; 32];
+		signer[..20].copy_from_slice(address.as_bytes());
+		let account = AccountId32::new(signer);
+		let origin = RuntimeOrigin::signed(account.clone());
+
+		let result = EnsureAddressTruncated::<EvmAccounts<Runtime>>::try_address_origin(&address, origin);
+
+		assert!(matches!(result, Ok(who) if who == account));
+	}
+
+	#[test]
+	fn ensure_address_truncated_should_accept_origin_when_non_zero_mapped_account_matches() {
+		let address = H160::from_low_u64_be(1);
+		let account = EvmAccounts::<Runtime>::truncated_account_id(address);
+		let origin = RuntimeOrigin::signed(account.clone());
+
+		let result = EnsureAddressTruncated::<EvmAccounts<Runtime>>::try_address_origin(&address, origin);
+
+		assert!(matches!(result, Ok(who) if who == account));
 	}
 }
 

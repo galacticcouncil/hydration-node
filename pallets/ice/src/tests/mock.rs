@@ -262,6 +262,7 @@ impl pallet_intent::Config for Test {
 	type DcaEarlyWindow = ConstU32<150>;
 	type SettlementEnabled = frame_support::traits::ConstBool<true>;
 	type MaxIntentsPerAccount = ConstU32<100>;
+	type MovableReserve = ();
 	type WeightInfo = ();
 }
 

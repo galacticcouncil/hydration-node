@@ -172,6 +172,23 @@ thread_local! {
 	pub static SETTLEMENT_ENABLED: std::cell::RefCell<bool> = const { std::cell::RefCell::new(true) };
 }
 
+thread_local! {
+	pub static MOVABLE_RESERVE: RefCell<BTreeMap<(AccountId, AssetId), Balance>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+pub struct MovableReserveMock;
+impl pallet_intent::MovableReserve<AccountId> for MovableReserveMock {
+	fn movable_reserve(asset: AssetId, who: &AccountId) -> Balance {
+		MOVABLE_RESERVE.with(|v| v.borrow().get(&(*who, asset)).copied().unwrap_or(Balance::MAX))
+	}
+}
+
+pub fn set_movable_reserve(who: AccountId, asset: AssetId, amount: Balance) {
+	MOVABLE_RESERVE.with(|v| {
+		v.borrow_mut().insert((who, asset), amount);
+	});
+}
+
 pub struct SettlementEnabledMock;
 impl frame_support::traits::Get<bool> for SettlementEnabledMock {
 	fn get() -> bool {
@@ -317,6 +334,7 @@ impl pallet_intent::Config for Test {
 	type DcaEarlyWindow = ConstU32<4>;
 	type SettlementEnabled = SettlementEnabledMock;
 	type MaxIntentsPerAccount = ConstU32<5>;
+	type MovableReserve = MovableReserveMock;
 	type WeightInfo = ();
 }
 

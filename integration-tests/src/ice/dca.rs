@@ -2055,11 +2055,11 @@ fn submit_intent_should_fail_when_dca_slippage_exceeds_the_runtime_cap() {
 
 /// Mirrors mainnet intent 33022831560945506806898098176165: 3% slippage with a hard
 /// limit 1.4% under the oracle estimate. Settlement enforces `max(hard_limit, oracle_min)`
-/// and the market clears the hard limit, but runtimes up to spec 447 withhold the DCA
-/// from `solver_input` because its hard limit exceeds `oracle_min`.
+/// and the market clears the hard limit, so `solver_input` must offer the DCA although its
+/// hard limit exceeds `oracle_min`.
 ///
-/// Follows the node path: `solver_input` → `readmit_withheld_dcas` → solve on the
-/// decoded snapshot → `validate_unsigned` → `submit_solution`. BOB's above-market swap
+/// Follows the node path: `solver_input` → solve on the decoded snapshot →
+/// `validate_unsigned` → `submit_solution`. BOB's above-market swap
 /// stands in for mainnet's dormant swaps: without an admitted intent `solver_input`
 /// returns no snapshot and the node has nothing to solve on.
 #[test]
@@ -2127,14 +2127,8 @@ fn dca_should_resolve_when_hard_limit_is_between_oracle_floor_and_market() {
 			}
 
 			let block = hydradx_runtime::System::block_number();
-			let (mut intents, encoded_state, eds, min_outs, fee, _mode) =
+			let (intents, encoded_state, _eds, min_outs, fee, _mode) =
 				pallet_ice::Pallet::<Runtime>::solver_input().expect("BOB's swap keeps the input non-empty");
-			ice_support::readmit::readmit_withheld_dcas(
-				&mut intents,
-				&eds,
-				pallet_intent::Intents::<Runtime>::iter().map(|(id, intent)| (id, intent.data)),
-				block,
-			);
 			assert!(
 				intents.iter().any(|i| i.id == dca_id),
 				"DCA {dca_id} not offered to the solver"

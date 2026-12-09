@@ -1625,6 +1625,23 @@ impl Get<bool> for IceSettlementEnabled {
 	}
 }
 
+pub struct IntentMovableReserve;
+impl pallet_intent::MovableReserve<AccountId> for IntentMovableReserve {
+	fn movable_reserve(asset: AssetId, who: &AccountId) -> Balance {
+		if asset == NativeAssetId::get() {
+			// The cap pallet-balances puts on `repatriate_reserved`: a lock may cover reserved
+			// balance, since a vote counts it and a transfer may take free balance below the lock.
+			<Balances as frame_support::traits::fungible::InspectHold<AccountId>>::reducible_total_balance_on_hold(
+				who,
+				frame_support::traits::tokens::Fortitude::Polite,
+			)
+		} else {
+			// Tokens and erc20 move a reserve regardless of locks.
+			Balance::MAX
+		}
+	}
+}
+
 impl pallet_intent::Config for Runtime {
 	type LazyExecutorHandler = LazyExecutor;
 	type RegistryHandler = AssetRegistry;
@@ -1640,6 +1657,7 @@ impl pallet_intent::Config for Runtime {
 	type DcaEarlyWindow = DcaEarlyWindow;
 	type SettlementEnabled = IceSettlementEnabled;
 	type MaxIntentsPerAccount = sp_core::ConstU32<100>;
+	type MovableReserve = IntentMovableReserve;
 	type WeightInfo = weights::pallet_intent::HydraWeight<Runtime>;
 }
 
