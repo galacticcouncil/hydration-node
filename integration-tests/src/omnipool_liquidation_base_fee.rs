@@ -163,13 +163,19 @@ fn full_fee_sell(asset_in: AssetId, asset_out: AssetId, amount_in: Balance) -> O
 
 fn current_slip_fees(asset_in: AssetId, asset_out: AssetId) -> TradeSlipFees {
 	let max_slip_fee = pallet_omnipool::SlipFee::<Runtime>::get().unwrap().max_slip_fee;
-	let side = |asset| {
+	let side = |asset, level| {
 		let q0 = pallet_omnipool::SlipFeeHubReserveAtBlockStart::<Runtime>::get(asset)
 			.unwrap_or_else(|| state(asset).hub_reserve);
-		apply_slip_fee_level(q0, max_slip_fee, pallet_omnipool::SlipFeeLevel::<Runtime>::get(asset))
+		apply_slip_fee_level(q0, max_slip_fee, level)
 	};
-	let (asset_in_hub_reserve, asset_in_max_slip_fee) = side(asset_in);
-	let (asset_out_hub_reserve, asset_out_max_slip_fee) = side(asset_out);
+	let (asset_in_hub_reserve, asset_in_max_slip_fee) = side(
+		asset_in,
+		pallet_omnipool::SlipFeeLevel::<Runtime>::get(asset_in).level_in,
+	);
+	let (asset_out_hub_reserve, asset_out_max_slip_fee) = side(
+		asset_out,
+		pallet_omnipool::SlipFeeLevel::<Runtime>::get(asset_out).level_out,
+	);
 	TradeSlipFees {
 		asset_in_hub_reserve,
 		asset_in_delta: pallet_omnipool::SlipFeeDelta::<Runtime>::get(asset_in),

@@ -2,7 +2,7 @@
 name = "pallet-evm-precompile-lock-manager"
 description = "Precompile that reports the locked GIGAHDX balance for an account, consumed by `LockableAToken.sol`'s `freeBalance` check."
 edition = "2021"
-version = "1.0.0"
+version = "1.1.0"
 authors = ["GalacticCouncil"]
 repository = "https://github.com/galacticcouncil/hydration-node"
 

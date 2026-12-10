@@ -14,6 +14,7 @@ pub mod route_executor;
 pub mod ice;
 pub mod intent;
 pub mod lazy_executor;
+pub mod precompiles;
 pub mod tokens;
 pub mod vesting;
 pub mod xyk;
@@ -308,3 +309,31 @@ pub fn bind_erc20(contract: EvmAddress) -> AssetId {
 // 		price
 // 	));
 // }
+
+/// configures the circuit breaker so moving `asset_id` to `egress` runs its full accounting path
+pub fn worst_case_egress(asset_id: AssetId, egress: &AccountId) -> Result<(), BenchmarkError> {
+	let stop = |_| BenchmarkError::Stop("circuit breaker setup failed");
+	crate::CircuitBreaker::set_global_withdraw_limit_params(
+		RawOrigin::Root.into(),
+		pallet_circuit_breaker::types::GlobalWithdrawLimitParameters {
+			limit: Balance::MAX / 2,
+			window: primitives::constants::time::unix_time::DAY,
+		},
+	)
+	.map_err(stop)?;
+	crate::CircuitBreaker::add_egress_accounts(RawOrigin::Root.into(), vec![egress.clone()]).map_err(stop)?;
+	if asset_id == crate::system::NativeAssetId::get() {
+		crate::CircuitBreaker::set_asset_category(
+			RawOrigin::Root.into(),
+			asset_id,
+			Some(pallet_circuit_breaker::GlobalAssetCategory::External),
+		)
+		.map_err(stop)?;
+	} else {
+		let price = Price::from_rational(1, 2);
+		add_as_accepted_currency(asset_id, price).map_err(|_| BenchmarkError::Stop("price setup failed"))?;
+		// the circuit breaker reads the per-block price that `on_initialize` would set
+		pallet_transaction_multi_payment::AcceptedCurrencyPrice::<Runtime>::insert(asset_id, price);
+	}
+	Ok(())
+}

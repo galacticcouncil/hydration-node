@@ -180,7 +180,6 @@ fp-self-contained = { workspace = true, features = ["serde"] }
 pallet-ethereum = { workspace = true }
 pallet-evm = { workspace = true }
 pallet-evm-chain-id = { workspace = true }
-pallet-evm-precompile-dispatch = { workspace = true }
 pallet-evm-precompile-simple = { workspace = true }
 pallet-evm-precompile-modexp = { workspace = true }
 pallet-evm-precompile-bn128 = { workspace = true }
@@ -374,7 +373,6 @@ std = [
     "pallet-dynamic-evm-fee/std",
     "pallet-evm/std",
     "pallet-evm-chain-id/std",
-    "pallet-evm-precompile-dispatch/std",
     "pallet-evm-precompile-simple/std",
     "pallet-evm-precompile-modexp/std",
     "pallet-evm-precompile-bn128/std",
