@@ -96,7 +96,7 @@ fn enable_slip_fee(assets: [AssetId; 2]) -> DispatchResult {
 		}),
 	)?;
 	for asset_id in assets {
-		Omnipool::set_asset_slip_fee_level(RawOrigin::Root.into(), asset_id, 50)?;
+		Omnipool::set_asset_slip_fee_level(RawOrigin::Root.into(), asset_id, 50, 75)?;
 	}
 	Ok(())
 }
@@ -456,9 +456,12 @@ runtime_benchmarks! {
 
 	set_asset_slip_fee_level {
 		init()?;
-	}: { Omnipool::set_asset_slip_fee_level(RawOrigin::Root.into(), DAI, 50)? }
+	}: { Omnipool::set_asset_slip_fee_level(RawOrigin::Root.into(), DAI, 50, 150)? }
 	verify {
-		assert_eq!(pallet_omnipool::SlipFeeLevel::<Runtime>::get(DAI), 50);
+		assert_eq!(
+			pallet_omnipool::SlipFeeLevel::<Runtime>::get(DAI),
+			pallet_omnipool::types::SlipFeeLevels { level_in: 50, level_out: 150 }
+		);
 	}
 
 	withdraw_protocol_liquidity {

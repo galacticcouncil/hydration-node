@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::SlipFeeConfig;
+use crate::types::{SlipFeeConfig, SlipFeeLevels};
 use codec::{Decode, Encode};
 use frame_support::traits::Hooks;
 use frame_support::{assert_noop, assert_ok};
@@ -31,16 +31,25 @@ fn ext(asset_fee: Permill) -> sp_io::TestExternalities {
 }
 
 /// Written directly: the hub scenarios use a 100% cap, above what `set_slip_fee` accepts.
-fn enable_slip_fee(max_slip_fee: Permill) {
+pub(super) fn enable_slip_fee(max_slip_fee: Permill) {
 	SlipFee::<Test>::put(SlipFeeConfig { max_slip_fee });
 }
 
+/// Sets both directions to `level`, which behaves as the single level did before.
 fn set_level(asset_id: AssetId, level: u8) {
 	assert_ok!(Omnipool::set_asset_slip_fee_level(
 		RuntimeOrigin::root(),
 		asset_id,
+		level,
 		level
 	));
+}
+
+fn levels(level: u8) -> SlipFeeLevels {
+	SlipFeeLevels {
+		level_in: level,
+		level_out: level,
+	}
 }
 
 /// Q₀ and cap for one side, computed here instead of through `apply_slip_fee_level`, so the
@@ -52,7 +61,7 @@ fn expected_side(q0: Balance, cap: Permill, level: u8) -> (Balance, Permill) {
 	}
 }
 
-fn last_protocol_fee() -> Balance {
+pub(super) fn last_protocol_fee() -> Balance {
 	System::events()
 		.into_iter()
 		.rev()
@@ -302,7 +311,7 @@ fn assert_improves_as_level_falls(pinned: &[(u8, u8, Balance, Balance)], is_sell
 fn set_asset_slip_fee_level_should_store_level_when_level_is_zero() {
 	ext(Permill::zero()).execute_with(|| {
 		set_level(TOKEN, 0);
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 0);
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), levels(0));
 		assert!(SlipFeeLevel::<Test>::contains_key(TOKEN));
 	});
 }
@@ -313,7 +322,7 @@ fn set_asset_slip_fee_level_should_remove_entry_when_level_is_full() {
 		set_level(TOKEN, 50);
 		set_level(TOKEN, 100);
 		assert!(!SlipFeeLevel::<Test>::contains_key(TOKEN));
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 100);
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), levels(100));
 	});
 }
 
@@ -323,7 +332,8 @@ fn set_asset_slip_fee_level_should_emit_event_with_level() {
 		set_level(TOKEN, 33);
 		expect_last_events(vec![Event::AssetSlipFeeLevelSet {
 			asset_id: TOKEN,
-			level: 33,
+			level_in: 33,
+			level_out: 33,
 		}
 		.into()]);
 	});
@@ -333,7 +343,7 @@ fn set_asset_slip_fee_level_should_emit_event_with_level() {
 fn set_asset_slip_fee_level_should_fail_when_asset_is_not_in_pool() {
 	ext(Permill::zero()).execute_with(|| {
 		assert_noop!(
-			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::root(), 1_234, 50),
+			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::root(), 1_234, 50, 50),
 			Error::<Test>::AssetNotFound
 		);
 	});
@@ -343,7 +353,7 @@ fn set_asset_slip_fee_level_should_fail_when_asset_is_not_in_pool() {
 fn set_asset_slip_fee_level_should_fail_when_asset_is_hub_asset() {
 	ext(Permill::zero()).execute_with(|| {
 		assert_noop!(
-			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::root(), LRNA, 50),
+			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::root(), LRNA, 50, 50),
 			Error::<Test>::AssetNotFound
 		);
 	});
@@ -353,7 +363,7 @@ fn set_asset_slip_fee_level_should_fail_when_asset_is_hub_asset() {
 fn set_asset_slip_fee_level_should_fail_when_origin_is_not_authority() {
 	ext(Permill::zero()).execute_with(|| {
 		assert_noop!(
-			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::signed(LP1), TOKEN, 50),
+			Omnipool::set_asset_slip_fee_level(RuntimeOrigin::signed(LP1), TOKEN, 50, 50),
 			DispatchError::BadOrigin
 		);
 	});
@@ -364,7 +374,7 @@ fn set_asset_slip_fee_level_should_store_level_when_level_is_above_full() {
 	ext(Permill::zero()).execute_with(|| {
 		set_level(TOKEN, 255);
 		assert!(SlipFeeLevel::<Test>::contains_key(TOKEN));
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 255);
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), levels(255));
 	});
 }
 
@@ -372,26 +382,29 @@ fn set_asset_slip_fee_level_should_store_level_when_level_is_above_full() {
 fn set_asset_slip_fee_level_call_should_decode_when_level_is_above_full() {
 	let mut encoded = crate::Call::<Test>::set_asset_slip_fee_level {
 		asset_id: TOKEN,
-		level: 50,
+		level_in: 50,
+		level_out: 50,
 	}
 	.encode();
-	// The level is the last byte of the call.
-	*encoded.last_mut().unwrap() = 255;
+	// The levels are the last two bytes of the call.
+	let len = encoded.len();
+	encoded[len - 2..].copy_from_slice(&[255, 255]);
 	assert_eq!(
 		crate::Call::<Test>::decode(&mut &encoded[..]),
 		Ok(crate::Call::<Test>::set_asset_slip_fee_level {
 			asset_id: TOKEN,
-			level: 255,
+			level_in: 255,
+			level_out: 255,
 		})
 	);
 }
 
 #[test]
-fn set_asset_slip_fee_level_should_store_single_byte_when_level_is_lowered() {
+fn set_asset_slip_fee_level_should_store_two_bytes_when_level_is_lowered() {
 	ext(Permill::zero()).execute_with(|| {
 		set_level(TOKEN, 50);
 		let raw = frame_support::storage::unhashed::get_raw(&SlipFeeLevel::<Test>::hashed_key_for(TOKEN));
-		assert_eq!(raw, Some(vec![50]));
+		assert_eq!(raw, Some(vec![50, 50]));
 	});
 }
 
@@ -437,7 +450,7 @@ fn remove_asset_should_clear_slip_fee_level_when_asset_has_level() {
 fn slip_fee_level_should_be_full_when_asset_has_no_entry() {
 	ext(Permill::zero()).execute_with(|| {
 		assert!(!SlipFeeLevel::<Test>::contains_key(TOKEN));
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 100);
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), levels(100));
 	});
 }
 
@@ -826,7 +839,7 @@ fn on_finalize_should_keep_slip_fee_level_when_block_ends() {
 		set_level(TOKEN, 50);
 		Trade::Sell.execute();
 		Omnipool::on_finalize(1);
-		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), 50);
+		assert_eq!(SlipFeeLevel::<Test>::get(TOKEN), levels(50));
 		assert!(SlipFeeDelta::<Test>::get(TOKEN).is_zero());
 	});
 }
