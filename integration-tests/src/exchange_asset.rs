@@ -1668,10 +1668,11 @@ fn send_hdx_to_aca_exchange_and_reserve_withdraw_from_acala() {
 }
 
 fn fund_acala_sovereign_with_hdx() {
-	assert_ok!(hydradx_runtime::Balances::transfer_allow_death(
-		RuntimeOrigin::signed(ALICE.into()),
+	assert_ok!(Currencies::update_balance(
+		RawOrigin::Root.into(),
 		parachain_reserve_account(),
-		2_000 * UNITS,
+		HDX,
+		2_000 * UNITS as i128,
 	));
 }
 
