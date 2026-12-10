@@ -88,7 +88,7 @@ impl<T: pallet_omnipool::Config<AssetId = AssetId>> OmnipoolDataProvider for Omn
 		pallet_omnipool::pallet::SlipFee::<T>::get()
 	}
 
-	fn slip_fee_levels() -> impl Iterator<Item = (AssetId, u8)> {
+	fn slip_fee_levels() -> impl Iterator<Item = (AssetId, pallet_omnipool::types::SlipFeeLevels)> {
 		pallet_omnipool::pallet::SlipFeeLevel::<T>::iter()
 	}
 }

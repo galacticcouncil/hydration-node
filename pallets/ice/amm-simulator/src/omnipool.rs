@@ -3,11 +3,11 @@
 use codec::Decode;
 use codec::Encode;
 use core::marker::PhantomData;
+use hydra_dx_math::omnipool::apply_slip_fee_level;
 use hydra_dx_math::omnipool::types::HubTradeSlipFees;
 use hydra_dx_math::omnipool::types::SignedBalance;
 use hydra_dx_math::omnipool::types::TradeFee;
 use hydra_dx_math::omnipool::types::TradeSlipFees;
-use hydra_dx_math::omnipool::{apply_slip_fee_level, FULL_SLIP_FEE_LEVEL};
 use hydra_dx_math::support::rational::round_to_rational;
 use hydra_dx_math::support::rational::Rounding;
 use hydra_dx_math::types::Ratio;
@@ -20,6 +20,7 @@ use ice_support::Balance;
 use pallet_omnipool::types::AssetReserveState;
 use pallet_omnipool::types::AssetState;
 use pallet_omnipool::types::SlipFeeConfig;
+use pallet_omnipool::types::SlipFeeLevels;
 use pallet_omnipool::types::Tradability;
 use primitive_types::U256;
 use primitives::constants::chain::CORE_ASSET_ID;
@@ -49,7 +50,7 @@ pub trait DataProvider {
 
 	fn slip_fee() -> Option<SlipFeeConfig>;
 
-	fn slip_fee_levels() -> impl Iterator<Item = (AssetId, u8)>;
+	fn slip_fee_levels() -> impl Iterator<Item = (AssetId, SlipFeeLevels)>;
 }
 
 /// Snapshot of Omnipool state for simulation purposes.
@@ -81,10 +82,10 @@ pub struct OmnipoolSnapshot {
 	/// shipped: skipping it keeps the encoding the runtime produces unchanged.
 	#[codec(skip)]
 	pub hub_sells_disabled: bool,
-	/// Mirrors `Omnipool::SlipFeeLevel`; absent = full. Filled by `snapshot()` in-process and by
+	/// Mirrors `Omnipool::SlipFeeLevel`; absent = 100 / 100. Filled by `snapshot()` in-process and by
 	/// the node after decoding: skipping it keeps the encoding the runtime produces unchanged.
 	#[codec(skip)]
-	pub slip_fee_levels: BTreeMap<AssetId, u8>,
+	pub slip_fee_levels: BTreeMap<AssetId, SlipFeeLevels>,
 	/// Base (asset fee, protocol fee) per asset. When set, sells use these and no slip fee, as a
 	/// liquidation sale does on-chain. Set by the node, not shipped.
 	#[codec(skip)]
@@ -137,10 +138,18 @@ impl OmnipoolSnapshot {
 		asset_out_hub_reserve: Balance,
 	) -> Option<TradeSlipFees> {
 		let cfg = self.slip_fee.clone()?;
-		let (asset_in_hub_reserve, asset_in_max_slip_fee) =
-			self.slip_fee_side(asset_in, asset_in_hub_reserve, cfg.max_slip_fee);
-		let (asset_out_hub_reserve, asset_out_max_slip_fee) =
-			self.slip_fee_side(asset_out, asset_out_hub_reserve, cfg.max_slip_fee);
+		let (asset_in_hub_reserve, asset_in_max_slip_fee) = self.slip_fee_side(
+			asset_in,
+			asset_in_hub_reserve,
+			cfg.max_slip_fee,
+			self.levels(asset_in).level_in,
+		);
+		let (asset_out_hub_reserve, asset_out_max_slip_fee) = self.slip_fee_side(
+			asset_out,
+			asset_out_hub_reserve,
+			cfg.max_slip_fee,
+			self.levels(asset_out).level_out,
+		);
 
 		Some(TradeSlipFees {
 			asset_in_hub_reserve,
@@ -158,7 +167,12 @@ impl OmnipoolSnapshot {
 		asset_out_hub_reserve: Balance,
 	) -> Option<HubTradeSlipFees> {
 		let cfg = self.slip_fee.clone()?;
-		let (asset_hub_reserve, max_slip_fee) = self.slip_fee_side(asset_out, asset_out_hub_reserve, cfg.max_slip_fee);
+		let (asset_hub_reserve, max_slip_fee) = self.slip_fee_side(
+			asset_out,
+			asset_out_hub_reserve,
+			cfg.max_slip_fee,
+			self.levels(asset_out).level_out,
+		);
 
 		Some(HubTradeSlipFees {
 			asset_hub_reserve,
@@ -176,23 +190,22 @@ impl OmnipoolSnapshot {
 			.unwrap_or(&current_hub_reserve)
 	}
 
+	fn levels(&self, asset_id: AssetId) -> SlipFeeLevels {
+		self.slip_fee_levels.get(&asset_id).copied().unwrap_or_default()
+	}
+
 	fn slip_fee_side(
 		&self,
 		asset_id: AssetId,
 		current_hub_reserve: Balance,
 		max_slip_fee: Permill,
+		level: u8,
 	) -> (Balance, Permill) {
-		// Not `unwrap_or_default()`: `u8::default()` is 0, which would switch the fee off.
-		let level = self
-			.slip_fee_levels
-			.get(&asset_id)
-			.copied()
-			.unwrap_or(FULL_SLIP_FEE_LEVEL);
 		apply_slip_fee_level(self.q0(asset_id, current_hub_reserve), max_slip_fee, level)
 	}
 
 	/// Fills `slip_fee_levels` from raw `Omnipool::SlipFeeLevel` storage. `storage` returns the
-	/// value under a key, `None` when unset.
+	/// value under a key, `None` when unset. A value that does not decode leaves the asset at the default.
 	pub fn fill_slip_fee_levels<T>(&mut self, storage: impl Fn(&[u8]) -> Option<Vec<u8>>)
 	where
 		T: pallet_omnipool::Config<AssetId = AssetId>,
@@ -202,8 +215,8 @@ impl OmnipoolSnapshot {
 			.keys()
 			.filter_map(|asset_id| {
 				let key = pallet_omnipool::SlipFeeLevel::<T>::hashed_key_for(asset_id);
-				let level = u8::decode(&mut &storage(&key)?[..]).ok()?;
-				Some((*asset_id, level))
+				let levels = SlipFeeLevels::decode(&mut &storage(&key)?[..]).ok()?;
+				Some((*asset_id, levels))
 			})
 			.collect();
 	}
