@@ -943,9 +943,9 @@ fn route_decision_should_keep_empty_route_when_liquidity_state_is_unavailable() 
 }
 
 /// Omnipool with assets 5 and 10 at price 1; every other venue empty.
-fn omnipool_liquidity_state(slip_fee_levels: &[(AssetId, u8)]) -> routing::LiquidityState {
+fn omnipool_liquidity_state(slip_fee_levels: &[(AssetId, (u8, u8))]) -> routing::LiquidityState {
 	use amm_simulator::omnipool::OmnipoolSnapshot;
-	use pallet_omnipool::types::{AssetReserveState, SlipFeeConfig, Tradability};
+	use pallet_omnipool::types::{AssetReserveState, SlipFeeConfig, SlipFeeLevels, Tradability};
 	use std::sync::Arc;
 
 	let pool = AssetReserveState {
@@ -964,7 +964,10 @@ fn omnipool_liquidity_state(slip_fee_levels: &[(AssetId, u8)]) -> routing::Liqui
 		slip_fee: Some(SlipFeeConfig {
 			max_slip_fee: sp_runtime::Permill::from_percent(50),
 		}),
-		slip_fee_levels: slip_fee_levels.iter().copied().collect(),
+		slip_fee_levels: slip_fee_levels
+			.iter()
+			.map(|&(asset, (level_in, level_out))| (asset, SlipFeeLevels { level_in, level_out }))
+			.collect(),
 		..Default::default()
 	};
 	(
@@ -986,7 +989,7 @@ fn omnipool_liquidity_state(slip_fee_levels: &[(AssetId, u8)]) -> routing::Liqui
 fn route_decision_should_accept_full_size_when_lowered_level_covers_debt() {
 	let collateral_amount = 100_000 * 10u128.pow(12);
 	let full = omnipool_liquidity_state(&[]);
-	let lowered = omnipool_liquidity_state(&[(5, 0), (10, 0)]);
+	let lowered = omnipool_liquidity_state(&[(5, (0, 0)), (10, (0, 0))]);
 	let (_, out_full) = routing::best_sell_route(&full, 5, 10, collateral_amount).expect("route at full level");
 	let (route, out_lowered) =
 		routing::best_sell_route(&lowered, 5, 10, collateral_amount).expect("route at lowered level");
@@ -1005,6 +1008,23 @@ fn route_decision_should_accept_full_size_when_lowered_level_covers_debt() {
 	assert_eq!(
 		routing::route_decision(InstanceKind::Generic, Some(&lowered), decision.clone(), "test"),
 		Ok(LiquidationDecision { route, ..decision })
+	);
+}
+
+#[test]
+fn best_sell_route_should_use_in_level_of_asset_in_and_out_level_of_asset_out_when_levels_differ() {
+	let collateral_amount = 100_000 * 10u128.pow(12);
+	let mixed = omnipool_liquidity_state(&[(5, (0, 255)), (10, (255, 0))]);
+	let lowered = omnipool_liquidity_state(&[(5, (0, 0)), (10, (0, 0))]);
+	let full = omnipool_liquidity_state(&[]);
+	let (_, out_mixed) = routing::best_sell_route(&mixed, 5, 10, collateral_amount).expect("route at mixed levels");
+	let (_, out_lowered) =
+		routing::best_sell_route(&lowered, 5, 10, collateral_amount).expect("route at lowered levels");
+	let (_, out_full) = routing::best_sell_route(&full, 5, 10, collateral_amount).expect("route at full level");
+	assert_eq!(out_mixed, out_lowered);
+	assert_eq!(
+		(out_lowered, out_full),
+		(83_333_333_333_333_333, 70_312_500_000_000_000)
 	);
 }
 

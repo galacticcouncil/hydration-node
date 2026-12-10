@@ -479,12 +479,16 @@ mod tests {
 		pallet_omnipool::SlipFeeLevel::<hydradx_runtime::Runtime>::hashed_key_for(asset_id)
 	}
 
+	fn levels(level_in: u8, level_out: u8) -> pallet_omnipool::types::SlipFeeLevels {
+		pallet_omnipool::types::SlipFeeLevels { level_in, level_out }
+	}
+
 	#[test]
-	fn fill_slip_fee_levels_should_read_level_when_storage_has_a_value() {
+	fn fill_slip_fee_levels_should_read_both_levels_when_storage_has_a_value() {
 		let mut snapshot = snapshot_with_assets(&[5, 15]);
 		let key = level_key(15);
-		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| 50u8.encode()));
-		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(15, 50)]));
+		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| vec![200, 10]));
+		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(15, levels(200, 10))]));
 	}
 
 	#[test]
@@ -495,11 +499,20 @@ mod tests {
 	}
 
 	#[test]
-	fn fill_slip_fee_levels_should_read_level_when_value_is_above_full() {
+	fn fill_slip_fee_levels_should_read_both_levels_when_values_are_above_full() {
 		let mut snapshot = snapshot_with_assets(&[5, 15]);
 		let key = level_key(15);
-		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| 255u8.encode()));
-		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(15, 255)]));
+		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| vec![255, 101]));
+		assert_eq!(snapshot.slip_fee_levels, BTreeMap::from([(15, levels(255, 101))]));
+	}
+
+	// A runtime that predates per-direction levels stores one byte; the asset then prices at the default.
+	#[test]
+	fn fill_slip_fee_levels_should_skip_asset_when_value_is_a_single_byte() {
+		let mut snapshot = snapshot_with_assets(&[5, 15]);
+		let key = level_key(15);
+		snapshot.fill_slip_fee_levels::<hydradx_runtime::Runtime>(|k| (k == key).then(|| vec![50]));
+		assert!(snapshot.slip_fee_levels.is_empty());
 	}
 
 	const APYUSD_SELLERS: [u128; 4] = [
