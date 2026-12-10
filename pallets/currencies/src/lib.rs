@@ -198,16 +198,18 @@ pub mod module {
 		) -> DispatchResultWithPostInfo {
 			let from = ensure_signed(origin)?;
 			let to = T::Lookup::lookup(dest)?;
-			// the benchmark covers the substrate side; a bound asset's contract call is metered
-			let (result, nested) = nested_evm::meter(None, || {
-				<Self as MultiCurrency<T::AccountId>>::transfer(
-					currency_id,
-					&from,
-					&to,
-					amount,
-					ExistenceRequirement::AllowDeath,
-				)
-			});
+			// the benchmark covers the substrate side; a bound asset's contract call is metered and
+			// held to the proof its declared weight reserves
+			let (result, nested) =
+				nested_evm::meter(None, Some(T::BoundErc20TransferMaxWeight::get().proof_size()), || {
+					<Self as MultiCurrency<T::AccountId>>::transfer(
+						currency_id,
+						&from,
+						&to,
+						amount,
+						ExistenceRequirement::AllowDeath,
+					)
+				});
 			// a failed transfer pays the declared upper bound
 			result?;
 			Ok(Some(T::WeightInfo::transfer_non_native_currency().saturating_add(nested.weight)).into())

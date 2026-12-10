@@ -163,29 +163,49 @@ pub mod nested_evm {
 	#[derive(Default)]
 	struct Meter {
 		usage: NestedEvmUsage,
-		budget: Option<u64>,
+		gas_budget: Option<u64>,
+		proof_budget: Option<u64>,
 	}
 
 	environmental::environmental!(meter: Meter);
 
-	/// runs `f` and returns what the nested evm calls inside it used; `gas_budget` caps their total
-	/// gas. meters nest and only the innermost one records
-	pub fn meter<R>(gas_budget: Option<u64>, f: impl FnOnce() -> R) -> (R, NestedEvmUsage) {
+	/// limits for one nested call under the active meter
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub struct Limits {
+		pub gas_limit: u64,
+		/// `None` leaves the proof size unlimited
+		pub proof_limit: Option<u64>,
+		/// a budget constrains the call, so running out means the caller ran out
+		pub capped: bool,
+	}
+
+	/// runs `f` and returns what the nested evm calls inside it used; the budgets cap their total
+	/// gas and proof size. meters nest and only the innermost one records
+	pub fn meter<R>(gas_budget: Option<u64>, proof_budget: Option<u64>, f: impl FnOnce() -> R) -> (R, NestedEvmUsage) {
 		let mut state = Meter {
-			budget: gas_budget,
+			gas_budget,
+			proof_budget,
 			..Default::default()
 		};
 		let result = meter::using(&mut state, f);
 		(result, state.usage)
 	}
 
-	/// the gas limit a nested call may use under the active budget, and whether the budget lowered it
-	pub fn cap_gas_limit(gas_limit: u64) -> (u64, bool) {
-		meter::with(|m| match m.budget {
-			Some(budget) if budget < gas_limit => (budget, true),
-			_ => (gas_limit, false),
+	/// the limits a nested call asking for `gas_limit` gets under the active meter
+	pub fn limits(gas_limit: u64) -> Limits {
+		meter::with(|m| {
+			let capped_gas = m.gas_budget.map_or(gas_limit, |budget| budget.min(gas_limit));
+			Limits {
+				gas_limit: capped_gas,
+				proof_limit: m.proof_budget,
+				capped: capped_gas < gas_limit || m.proof_budget.is_some(),
+			}
 		})
-		.unwrap_or((gas_limit, false))
+		.unwrap_or(Limits {
+			gas_limit,
+			proof_limit: None,
+			capped: false,
+		})
 	}
 
 	/// records a finished nested call
@@ -194,8 +214,11 @@ pub mod nested_evm {
 			m.usage.gas = m.usage.gas.saturating_add(gas);
 			m.usage.weight = m.usage.weight.saturating_add(weight);
 			m.usage.out_of_budget |= out_of_budget;
-			if let Some(budget) = m.budget.as_mut() {
+			if let Some(budget) = m.gas_budget.as_mut() {
 				*budget = budget.saturating_sub(gas);
+			}
+			if let Some(budget) = m.proof_budget.as_mut() {
+				*budget = budget.saturating_sub(weight.proof_size());
 			}
 		});
 	}
@@ -205,24 +228,53 @@ pub mod nested_evm {
 		use super::*;
 
 		#[test]
-		fn meter_caps_nested_calls_and_tracks_the_budget() {
-			let (_, usage) = meter(Some(150_000), || {
-				assert_eq!(cap_gas_limit(100_000), (100_000, false));
-				record(60_000, Weight::from_parts(1, 10), false);
-				assert_eq!(cap_gas_limit(100_000), (90_000, true));
-				record(90_000, Weight::from_parts(2, 20), true);
-				assert_eq!(cap_gas_limit(100_000), (0, true));
+		fn meter_caps_nested_calls_and_tracks_the_budgets() {
+			let (_, usage) = meter(Some(150_000), Some(1_000), || {
+				assert_eq!(
+					limits(100_000),
+					Limits {
+						gas_limit: 100_000,
+						proof_limit: Some(1_000),
+						capped: true
+					}
+				);
+				record(60_000, Weight::from_parts(1, 400), false);
+				assert_eq!(
+					limits(100_000),
+					Limits {
+						gas_limit: 90_000,
+						proof_limit: Some(600),
+						capped: true
+					}
+				);
+				record(90_000, Weight::from_parts(2, 600), true);
+				assert_eq!(limits(100_000).gas_limit, 0);
+				assert_eq!(limits(100_000).proof_limit, Some(0));
 			});
 			assert_eq!(usage.gas, 150_000);
-			assert_eq!(usage.weight, Weight::from_parts(3, 30));
+			assert_eq!(usage.weight, Weight::from_parts(3, 1_000));
 			assert!(usage.out_of_budget);
 		}
 
 		#[test]
+		fn gas_budget_alone_caps_only_when_lower() {
+			meter(Some(500_000), None, || {
+				assert_eq!(
+					limits(100_000),
+					Limits {
+						gas_limit: 100_000,
+						proof_limit: None,
+						capped: false
+					}
+				);
+			});
+		}
+
+		#[test]
 		fn inner_meter_shadows_the_outer_one() {
-			let (inner, outer) = meter(Some(10), || {
-				let (_, inner) = meter(None, || {
-					assert_eq!(cap_gas_limit(1_000), (1_000, false));
+			let (inner, outer) = meter(Some(10), None, || {
+				let (_, inner) = meter(None, None, || {
+					assert!(!limits(1_000).capped);
 					record(500, Weight::zero(), false);
 				});
 				inner
@@ -232,8 +284,15 @@ pub mod nested_evm {
 		}
 
 		#[test]
-		fn no_meter_means_no_cap() {
-			assert_eq!(cap_gas_limit(400_000), (400_000, false));
+		fn no_meter_means_no_limits() {
+			assert_eq!(
+				limits(400_000),
+				Limits {
+					gas_limit: 400_000,
+					proof_limit: None,
+					capped: false
+				}
+			);
 			record(1, Weight::zero(), false);
 		}
 	}

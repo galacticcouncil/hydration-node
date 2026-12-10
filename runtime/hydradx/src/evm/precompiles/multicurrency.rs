@@ -501,9 +501,13 @@ where
 		}
 	}
 
-	/// runs `f` and charges the nested evm calls it makes, capped at the caller's remaining gas
+	/// runs `f` and charges the nested evm calls it makes, capped at what the caller can still pay
 	fn with_nested_evm<T>(handle: &mut impl PrecompileHandle, f: impl FnOnce() -> T) -> Result<T, PrecompileFailure> {
-		let (result, usage) = nested_evm::meter(Some(handle.remaining_gas()), f);
+		let remaining_gas = handle.remaining_gas();
+		// the proof the remaining gas could pay for, as frontier limits a direct call
+		let proof_budget = remaining_gas
+			/ <<Runtime as pallet_evm::Config>::GasLimitPovSizeRatio as frame_support::traits::Get<u64>>::get();
+		let (result, usage) = nested_evm::meter(Some(remaining_gas), Some(proof_budget), f);
 		handle.record_cost(usage.gas)?;
 		handle.record_external_cost(None, Some(usage.weight.proof_size()), None)?;
 		if usage.out_of_budget {

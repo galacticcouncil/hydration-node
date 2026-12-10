@@ -375,6 +375,45 @@ fn sell_dot() {
 }
 
 #[test]
+fn atoken_balance_through_asset_precompile_should_run_out_of_gas_instead_of_returning_zero() {
+	with_aave(|| {
+		assert_ok!(Router::sell(
+			hydradx_runtime::RuntimeOrigin::signed(ALICE.into()),
+			DOT,
+			ADOT,
+			ONE,
+			0,
+			vec![Trade {
+				pool: Aave,
+				asset_in: DOT,
+				asset_out: ADOT,
+			}]
+			.try_into()
+			.unwrap()
+		));
+		let precompile = HydraErc20Mapping::encode_evm_address(ADOT);
+		let alice = EVMAccounts::evm_address(&AccountId::from(ALICE));
+		let mut data = Into::<u32>::into(hydradx_runtime::evm::Function::BalanceOf)
+			.to_be_bytes()
+			.to_vec();
+		data.extend_from_slice(sp_core::H256::from(alice).as_bytes());
+
+		let short = Executor::<hydradx_runtime::Runtime>::view(CallContext::new_view(precompile), data.clone(), 30_000);
+		assert_eq!(
+			short.exit_reason,
+			pallet_evm::ExitReason::Error(pallet_evm::ExitError::OutOfGas)
+		);
+
+		let enough = Executor::<hydradx_runtime::Runtime>::view(CallContext::new_view(precompile), data, 2_000_000);
+		assert_eq!(
+			enough.exit_reason,
+			pallet_evm::ExitReason::Succeed(pallet_evm::ExitSucceed::Returned)
+		);
+		assert_eq!(U256::from_big_endian(&enough.value), U256::from(ONE));
+	})
+}
+
+#[test]
 fn buy_adot() {
 	with_aave(|| {
 		assert_ok!(Router::buy(

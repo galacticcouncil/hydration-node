@@ -232,11 +232,16 @@ impl orml_tokens::Config for Runtime {
 
 parameter_types! {
 	pub ReserveAccount: AccountId = PalletId( * b"curreser").into_account_truncating();
-	pub BoundErc20TransferMaxWeight: Weight =
+	// nested calls estimate up to ~1.1 bytes of proof per gas (a 400k-gas token call reached 362 KB in
+	// the integration suite), far above the gas / 4 a transaction gets
+	pub BoundErc20TransferMaxWeight: Weight = Weight::from_parts(
 		<<Runtime as pallet_evm::Config>::GasWeightMapping as pallet_evm::GasWeightMapping>::gas_to_weight(
 			crate::evm::erc20_currency::GAS_LIMIT,
 			false,
-		);
+		)
+		.ref_time(),
+		512 * 1024,
+	);
 }
 
 // The latest versions of the orml-currencies pallet don't emit events.
