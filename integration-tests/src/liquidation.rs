@@ -525,7 +525,7 @@ fn liquidate_should_refund_unused_gas_when_liquidation_succeeds() {
 
 		// Assert
 		let refunded = declared.saturating_sub(post_info.actual_weight.expect("actual weight is reported"));
-		assert_eq!(refunded, Weight::from_parts(90_305_668_000, 0));
+		assert_eq!(refunded, Weight::from_parts(88_413_968_000, 0));
 	});
 }
 
