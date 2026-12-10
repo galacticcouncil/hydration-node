@@ -480,10 +480,11 @@ impl pallet_message_queue::Config for Runtime {
 pub struct ProcessXcmWithBreaker<MessageOrigin, MessageProcessor>(PhantomData<(MessageOrigin, MessageProcessor)>);
 
 fn process_xcm_with_breaker_weight() -> Weight {
-	// Worst-case settlement performs eight reads and four writes. The fixed component covers
-	// the comparison and accumulator arithmetic; the proof size covers all five storage keys.
+	// Worst-case settlement (a refused `note_egress` followed by `record_egress`) performs sixteen reads
+	// and four writes. The fixed component covers the comparison and accumulator arithmetic; the proof
+	// size covers all five storage keys.
 	Weight::from_parts(10_000_000, 4096)
-		.saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads_writes(8, 4))
+		.saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads_writes(16, 4))
 }
 
 impl<MessageOrigin, MessageProcessor> frame_support::traits::ProcessMessage
@@ -513,7 +514,13 @@ where
 			// Inbound reserve transfers have withdrawn == 0; they must offset earlier egress,
 			// not be dropped by a saturating subtraction.
 			if withdrawn > deposited {
-				let _ = pallet_circuit_breaker::Pallet::<Runtime>::note_egress(withdrawn.saturating_sub(deposited));
+				let net_egress = withdrawn.saturating_sub(deposited);
+				// The hooks gate every in-message egress, so this only fails if the limit state changed
+				// mid-message. Funds have already left by now, so the egress is recorded regardless.
+				if let Err(error) = pallet_circuit_breaker::Pallet::<Runtime>::note_egress(net_egress) {
+					log::error!(target: "xcm::circuit-breaker", "settling in-message egress {net_egress} failed: {error:?}");
+					pallet_circuit_breaker::Pallet::<Runtime>::record_egress(net_egress);
+				}
 			} else if deposited > withdrawn {
 				pallet_circuit_breaker::Pallet::<Runtime>::note_deposit(deposited.saturating_sub(withdrawn));
 			}

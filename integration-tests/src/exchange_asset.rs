@@ -1602,3 +1602,120 @@ fn craft_exchange_asset_xcm_with_amount<RC: Decode + GetDispatchInfo>(
 	]);
 	VersionedXcm::from(message)
 }
+
+fn set_aca_external_with_withdraw_limit(limit: Balance) {
+	use pallet_circuit_breaker::{types::GlobalWithdrawLimitParameters, GlobalAssetCategory};
+
+	assert_ok!(hydradx_runtime::CircuitBreaker::set_asset_category(
+		RuntimeOrigin::root(),
+		ACA,
+		Some(GlobalAssetCategory::External)
+	));
+	assert_ok!(hydradx_runtime::CircuitBreaker::set_global_withdraw_limit_params(
+		RuntimeOrigin::root(),
+		GlobalWithdrawLimitParameters {
+			limit,
+			window: primitives::constants::time::unix_time::DAY,
+		}
+	));
+}
+
+/// Withdraws HDX (not counted by the withdraw limit) from Acala's sovereign account, exchanges it for ACA
+/// (counted) and sends the ACA back to its reserve.
+fn send_hdx_to_aca_exchange_and_reserve_withdraw_from_acala() {
+	Acala::execute_with(|| {
+		let message = Xcm(vec![
+			WithdrawAsset((hdx_location(), 1_000 * UNITS).into()),
+			BuyExecution {
+				fees: (hdx_location(), 500 * UNITS).into(),
+				weight_limit: Unlimited,
+			},
+			ExchangeAsset {
+				give: Definite((hdx_location(), 100 * UNITS).into()),
+				want: (aca_location(), 1u128).into(),
+				maximal: SELL,
+			},
+			InitiateReserveWithdraw {
+				assets: Wild(AllOf {
+					id: AssetId(aca_location()),
+					fun: WildFungibility::Fungible,
+				}),
+				reserve: Location::new(1, [Junction::Parachain(ACALA_PARA_ID)]),
+				xcm: Xcm(vec![DepositAsset {
+					assets: All.into(),
+					beneficiary: Location::new(0, [Junction::AccountId32 { id: BOB, network: None }]),
+				}]),
+			},
+			RefundSurplus,
+			DepositAsset {
+				assets: All.into(),
+				beneficiary: Location::new(
+					0,
+					[Junction::AccountId32 {
+						id: parachain_reserve_account().into(),
+						network: None,
+					}],
+				),
+			},
+		]);
+
+		assert_ok!(hydradx_runtime::PolkadotXcm::send_xcm(
+			Here,
+			Location::new(1, [Junction::Parachain(HYDRA_PARA_ID)]),
+			message
+		));
+	});
+}
+
+fn fund_acala_sovereign_with_hdx() {
+	assert_ok!(hydradx_runtime::Balances::transfer_allow_death(
+		RuntimeOrigin::signed(ALICE.into()),
+		parachain_reserve_account(),
+		2_000 * UNITS,
+	));
+}
+
+#[test]
+fn exchange_asset_should_fail_when_exchanged_out_asset_exceeds_withdraw_limit() {
+	TestNet::reset();
+	let mut omnipool_aca_before = 0;
+	Hydra::execute_with(|| {
+		setup_aca_omnipool();
+		fund_acala_sovereign_with_hdx();
+		// Far below the value of the ACA bought for 100 HDX.
+		set_aca_external_with_withdraw_limit(1_000);
+		omnipool_aca_before = Currencies::free_balance(ACA, &Omnipool::protocol_account());
+	});
+
+	send_hdx_to_aca_exchange_and_reserve_withdraw_from_acala();
+
+	Hydra::execute_with(|| {
+		assert_xcm_message_processing_failed();
+		assert_eq!(
+			Currencies::free_balance(ACA, &Omnipool::protocol_account()),
+			omnipool_aca_before,
+			"no ACA may leave the omnipool when the exchanged-out amount is over the withdraw limit"
+		);
+		assert_eq!(hydradx_runtime::CircuitBreaker::withdraw_limit_accumulator().0, 0);
+	});
+}
+
+#[test]
+fn exchange_asset_should_record_egress_when_exchanged_out_asset_is_under_withdraw_limit() {
+	TestNet::reset();
+	let mut omnipool_aca_before = 0;
+	Hydra::execute_with(|| {
+		setup_aca_omnipool();
+		fund_acala_sovereign_with_hdx();
+		set_aca_external_with_withdraw_limit(1_000_000 * UNITS);
+		omnipool_aca_before = Currencies::free_balance(ACA, &Omnipool::protocol_account());
+	});
+
+	send_hdx_to_aca_exchange_and_reserve_withdraw_from_acala();
+
+	Hydra::execute_with(|| {
+		assert_xcm_message_processing_passed();
+		assert!(Currencies::free_balance(ACA, &Omnipool::protocol_account()) < omnipool_aca_before);
+		assert!(hydradx_runtime::CircuitBreaker::withdraw_limit_accumulator().0 > 0);
+	});
+}
