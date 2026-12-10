@@ -16,7 +16,8 @@
 // limitations under the License.
 
 //! placeholder weights for `evm_precompiles`: `modexp_odd_*` from polkadot-sdk#14177 (asset-hub-westend), bn128 and
-//! blake2f from pallet-revive's `SubstrateWeight`. regenerate with `scripts/benchmarking.sh` on the bench machine.
+//! blake2f from pallet-revive's `SubstrateWeight`, `currency_*` from `pallet_currencies` without the circuit-breaker
+//! hooks. regenerate with `scripts/benchmarking.sh` on the bench machine.
 
 #![cfg_attr(rustfmt, rustfmt_skip)]
 #![allow(unused_parens)]
@@ -82,5 +83,25 @@ impl<T: frame_system::Config> evm_precompiles::WeightInfo for HydraWeight<T> {
 		// Minimum execution time: 1_093_000 picoseconds.
 		Weight::from_parts(1_480_121, 0)
 			.saturating_add(Weight::from_parts(29_667, 0).saturating_mul(r.into()))
+	}
+	fn currency_transfer_native() -> Weight {
+		Weight::from_parts(82_318_000, 3593)
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+	}
+	fn currency_transfer() -> Weight {
+		Weight::from_parts(195_872_000, 12911)
+			.saturating_add(T::DbWeight::get().reads(13_u64))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
+	}
+	fn currency_deposit() -> Weight {
+		Weight::from_parts(83_543_000, 3593)
+			.saturating_add(T::DbWeight::get().reads(7_u64))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
+	}
+	fn currency_withdraw() -> Weight {
+		Weight::from_parts(83_543_000, 3593)
+			.saturating_add(T::DbWeight::get().reads(7_u64))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
 	}
 }

@@ -13,13 +13,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::benchmarking::{register_external_asset, worst_case_egress};
 use crate::evm::precompiles::{pricing, BLAKE2F, BN_ADD, BN_MUL, BN_PAIRING, MODEXP};
 use crate::weights::evm_precompiles::HydraWeight;
-use crate::Runtime;
+use crate::{Currencies, Runtime};
 use fp_evm::{Context, Transfer};
+use frame_benchmarking::{account, BenchmarkError};
+use frame_support::{assert_ok, traits::ExistenceRequirement};
 use hex_literal::hex;
 use orml_benchmarking::runtime_benchmarks;
+use orml_traits::{MultiCurrency, MultiCurrencyExtended};
 use pallet_evm::{ExitError, ExitReason, PrecompileHandle, PrecompileResult};
+use primitives::{AccountId, AssetId, Balance};
 use sp_core::{H160, H256, U256};
 use sp_std::{vec, vec::Vec};
 
@@ -28,6 +33,21 @@ const BN_ADD_INPUT: [u8; 128] = hex!("089142debb13c461f61523586a60732d8b69c5b38a
 const BN_MUL_INPUT: [u8; 96] = hex!("089142debb13c461f61523586a60732d8b69c5b38a3380a74da7b2961d867dbf2d5fc7bbc013c16d7945f190b232eacc25da675c0eb093fe6b9f1b4b4e107b36ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
 const BN_PAIR: [u8; 192] = hex!("1a4db8abfea95acd4ac4bdf3d9082de13dcb9b2a73d6aa98a296a7d7d1009a8a1e8a143f9ed8661a223e211c4f70b1ac1d5057d71e31f182637b6f26de9a59190e817e9fb476d397b0f09aa07d290cc830ceac3ef815c5b8f45caf2cdafd90e209888f93aab917c7b6a9f8ee7174ff889961ff3509256873a774926c0c5b9a0f1005b845c9f53465d9371efb0eb934ecc8db144d466eaf06614e89c77305c35501951dfd5ce7f374b05b2b2a0737a5251ce4d9f53f0ee7fe79399aa09d6bfe94");
 const BLAKE2F_INPUT: [u8; 213] = hex!("0000000048c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b61626300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000001");
+
+const FUNDS: Balance = 1_000_000 * primitives::constants::currency::UNITS;
+const AMOUNT: Balance = 1_000 * primitives::constants::currency::UNITS;
+
+fn fund(asset_id: AssetId, who: &AccountId) {
+	assert_ok!(<Currencies as MultiCurrencyExtended<AccountId>>::update_balance(
+		asset_id,
+		who,
+		FUNDS as i128
+	));
+}
+
+fn external_asset() -> Result<AssetId, BenchmarkError> {
+	register_external_asset(b"EXT".to_vec()).map_err(|_| BenchmarkError::Stop("asset registration failed"))
+}
 
 struct BenchHandle {
 	input: Vec<u8>,
@@ -141,6 +161,47 @@ impl PrecompileHandle for BenchHandle {
 
 runtime_benchmarks! {
 	{ Runtime, evm_precompiles }
+
+	currency_transfer_native {
+		let asset_id = crate::system::NativeAssetId::get();
+		let from: AccountId = account("from", 0, 1);
+		let to: AccountId = account("to", 0, 1);
+		worst_case_egress(asset_id, &to)?;
+		fund(asset_id, &from);
+	}: {
+		assert_ok!(<Currencies as MultiCurrency<AccountId>>::transfer(asset_id, &from, &to, AMOUNT, ExistenceRequirement::AllowDeath));
+	}
+	verify {}
+
+	currency_transfer {
+		let asset_id = external_asset()?;
+		let from: AccountId = account("from", 0, 1);
+		let to: AccountId = account("to", 0, 1);
+		worst_case_egress(asset_id, &to)?;
+		fund(asset_id, &from);
+	}: {
+		assert_ok!(<Currencies as MultiCurrency<AccountId>>::transfer(asset_id, &from, &to, AMOUNT, ExistenceRequirement::AllowDeath));
+	}
+	verify {}
+
+	currency_deposit {
+		let asset_id = external_asset()?;
+		let who: AccountId = account("who", 0, 1);
+		worst_case_egress(asset_id, &account("egress", 0, 1))?;
+	}: {
+		assert_ok!(<Currencies as MultiCurrency<AccountId>>::deposit(asset_id, &who, AMOUNT));
+	}
+	verify {}
+
+	currency_withdraw {
+		let asset_id = external_asset()?;
+		let who: AccountId = account("who", 0, 1);
+		worst_case_egress(asset_id, &account("egress", 0, 1))?;
+		fund(asset_id, &who);
+	}: {
+		assert_ok!(<Currencies as MultiCurrency<AccountId>>::withdraw(asset_id, &who, AMOUNT, ExistenceRequirement::AllowDeath));
+	}
+	verify {}
 
 	modexp_odd_32 {
 		let e in 0 .. 31;

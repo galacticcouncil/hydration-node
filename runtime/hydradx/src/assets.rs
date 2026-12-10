@@ -232,6 +232,11 @@ impl orml_tokens::Config for Runtime {
 
 parameter_types! {
 	pub ReserveAccount: AccountId = PalletId( * b"curreser").into_account_truncating();
+	pub BoundErc20TransferMaxWeight: Weight =
+		<<Runtime as pallet_evm::Config>::GasWeightMapping as pallet_evm::GasWeightMapping>::gas_to_weight(
+			crate::evm::erc20_currency::GAS_LIMIT,
+			false,
+		);
 }
 
 // The latest versions of the orml-currencies pallet don't emit events.
@@ -246,6 +251,7 @@ impl pallet_currencies::Config for Runtime {
 	type GetNativeCurrencyId = NativeAssetId;
 	type RegistryInspect = AssetRegistry;
 	type EgressHandler = circuit_breaker::WithdrawLimitHandler;
+	type BoundErc20TransferMaxWeight = BoundErc20TransferMaxWeight;
 	type WeightInfo = weights::pallet_currencies::HydraWeight<Runtime>;
 }
 

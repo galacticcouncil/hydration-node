@@ -4,15 +4,17 @@ use evm::{
 	ExitError, ExitReason,
 };
 use fp_evm::Vicinity;
+use fp_evm::WeightInfo;
 use frame_support::storage::with_transaction;
 use frame_support::traits::Get;
+use frame_support::weights::Weight;
 use frame_system;
-use hydradx_traits::evm::{CallContext, CallResult, EVM};
+use hydradx_traits::evm::{nested_evm, CallContext, CallResult, EVM};
 use pallet_evm::runner::stack::SubstrateStackState;
 use pallet_evm::{
 	self, runner::Runner as EvmRunnerT, AccountProvider as EvmAccountProviderT, AddressMapping as EvmAddressMappingT,
 };
-use pallet_evm::{AccountProvider, AddressMapping, Config};
+use pallet_evm::{AccountProvider, AddressMapping, Config, GasWeightMapping};
 use sp_core::{H160, U256};
 use sp_runtime::{DispatchError, TransactionOutcome};
 use sp_std::vec;
@@ -22,18 +24,18 @@ pub type BalanceOf<T> =
 	<<T as pallet_evm::Config>::Currency as frame_support::traits::Currency<pallet_evm::AccountIdOf<T>>>::Balance;
 pub type NonceIdOf<T> = <<T as Config>::AccountProvider as AccountProvider>::Nonce;
 
-environmental::environmental!(nested_gas: u64);
-
-/// runs `f` and returns the gas used by every `Executor` call and view made inside it
-pub fn meter_nested_gas<R>(f: impl FnOnce() -> R) -> (R, u64) {
-	let mut used = 0u64;
-	let result = nested_gas::using(&mut used, f);
-	(result, used)
+/// tracks a nested call's proof size without limiting it: the caller's own limit applies once the
+/// usage is reported, and the fixed gas limits of nested calls only budget standard gas
+fn nested_weight_limit() -> Weight {
+	Weight::MAX
 }
 
-fn metered(result: CallResult) -> CallResult {
-	nested_gas::with(|used| *used = used.saturating_add(result.gas_used.try_into().unwrap_or(u64::MAX)));
-	result
+/// reports a finished nested call to the active nested-evm meter; `gas` is standard gas within the
+/// call's own limit (the dispatcher charges extra gas in full), proof size goes separately
+fn report_nested<T: Config>(gas: u64, exit_reason: &ExitReason, proof_size: u64, capped: bool) {
+	let ref_time = <T as Config>::GasWeightMapping::gas_to_weight(gas, false).ref_time();
+	let out_of_budget = capped && *exit_reason == ExitReason::Error(ExitError::OutOfGas);
+	nested_evm::record(gas, Weight::from_parts(ref_time, proof_size), out_of_budget);
 }
 
 pub struct Executor<R>(sp_std::marker::PhantomData<R>);
@@ -58,7 +60,8 @@ where
 		let config = <T as Config>::config();
 		let precompiles = T::PrecompilesValue::get();
 		let metadata = StackSubstateMetadata::new(gas, config);
-		let state = SubstrateStackState::new(&vicinity, metadata, None, None);
+		let weight_info = WeightInfo::new_from_weight_limit(Some(nested_weight_limit()), Some(0)).unwrap_or(None);
+		let state = SubstrateStackState::new(&vicinity, metadata, weight_info, None);
 		let account = T::AddressMapping::into_account_id(origin);
 		let nonce = T::AccountProvider::account_nonce(&account.clone().into());
 		let mut executor = StackExecutor::new_with_precompiles(state, config, &precompiles);
@@ -78,7 +81,7 @@ where
 {
 	fn call(context: CallContext, data: Vec<u8>, value: U256, gas: u64) -> CallResult {
 		let extra_gas = pallet_dispatcher::Pallet::<T>::extra_gas();
-		let gas_limit = gas.saturating_add(extra_gas);
+		let (gas_limit, capped) = nested_evm::cap_gas_limit(gas.saturating_add(extra_gas));
 		log::trace!(target: "evm::executor", "Call with extra gas {extra_gas:?}");
 
 		let source_evm_address = context.sender;
@@ -100,10 +103,25 @@ where
 			vec![],
 			false, // is_transactional - we dont need to check for  EIP-3607, and it also makes the payed fee zeo
 			false, // validate
-			None,  // weight_limit
-			None,  // proof_size_base_cost
+			Some(nested_weight_limit()),
+			Some(0), // proof_size_base_cost
 			evm_config,
 		);
+
+		let (standard_gas, proof_size) = match &call_info_result {
+			Ok(info) => (
+				info.used_gas.standard.try_into().unwrap_or(u64::MAX),
+				info.weight_info
+					.as_ref()
+					.and_then(|w| w.proof_size_usage)
+					.unwrap_or_default(),
+			),
+			Err(_) => (0, 0),
+		};
+		let metered = |result: CallResult| {
+			report_nested::<T>(standard_gas.min(gas), &result.exit_reason, proof_size, capped);
+			result
+		};
 
 		frame_system::Account::<T>::mutate(source_account_id.clone(), |a| a.nonce = original_nonce);
 
@@ -111,7 +129,7 @@ where
 			Ok(info) => {
 				log::trace!(target: "evm::executor", "Call executed - used gas {:?}", info.used_gas);
 				if extra_gas > 0 {
-					match u64::try_from(info.used_gas.effective) {
+					match u64::try_from(info.used_gas.standard) {
 						Ok(standard_gas_u64) => {
 							let extra_gas_used = standard_gas_u64.saturating_sub(gas);
 							log::trace!(target: "evm::executor", "Used extra gas -{extra_gas_used:?}");
@@ -134,7 +152,7 @@ where
 					exit_reason: info.exit_reason,
 					value: info.value,
 					contract: context.contract,
-					gas_used: info.used_gas.effective,
+					gas_used: info.used_gas.standard,
 					gas_limit: U256::from(gas_limit),
 				}
 			}
@@ -155,7 +173,8 @@ where
 
 	fn view(context: CallContext, data: Vec<u8>, gas: u64) -> CallResult {
 		let extra_gas = pallet_dispatcher::Pallet::<T>::extra_gas();
-		let gas_limit = gas.saturating_add(extra_gas);
+		let (gas_limit, capped) = nested_evm::cap_gas_limit(gas.saturating_add(extra_gas));
+		let mut proof_size = 0u64;
 		log::trace!(target: "evm::executor", "View call with extra gas {extra_gas:?}");
 
 		let mut extra_gas_used = 0u64;
@@ -172,6 +191,11 @@ where
 					vec![],
 				);
 				let gas_used_val = executor.used_gas();
+				proof_size = executor
+					.state()
+					.weight_info()
+					.and_then(|w| w.proof_size_usage)
+					.unwrap_or_default();
 				if extra_gas > 0 {
 					extra_gas_used = gas_used_val.saturating_sub(gas);
 					log::trace!(target: "evm::executor", "View used extra gas -{extra_gas_used:?}");
@@ -198,6 +222,8 @@ where
 			log::trace!(target: "evm::executor", "Used extra gas -{extra_gas_used:?}");
 			pallet_dispatcher::Pallet::<T>::decrease_extra_gas(extra_gas_used);
 		}
-		metered(result)
+		let standard_gas = result.gas_used.try_into().unwrap_or(u64::MAX);
+		report_nested::<T>(standard_gas.min(gas), &result.exit_reason, proof_size, capped);
+		result
 	}
 }

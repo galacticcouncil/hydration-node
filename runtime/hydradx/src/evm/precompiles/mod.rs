@@ -27,7 +27,7 @@ use crate::evm::precompiles::{
 	multicurrency::MultiCurrencyPrecompile,
 };
 use codec::{Decode, DecodeLimit};
-use frame_support::dispatch::{GetDispatchInfo, PostDispatchInfo};
+use frame_support::dispatch::{DispatchClass, GetDispatchInfo, Pays, PostDispatchInfo};
 use pallet_evm::{
 	AddressMapping, ExitError, ExitRevert, ExitSucceed, IsPrecompileResult, Precompile, PrecompileFailure,
 	PrecompileHandle, PrecompileOutput, PrecompileResult, PrecompileSet,
@@ -194,6 +194,8 @@ where
 			Some(pallet_evm_precompile_lock_manager::LockManagerPrecompile::<
 				R,
 				crate::evm::precompiles::GigaHdxATokenAddress,
+				TokenLookupProof,
+				AccountMappingProof,
 			>::execute(handle))
 		} else if address == DISPATCH_ADDR {
 			Some(dispatch::<R>(handle))
@@ -219,34 +221,64 @@ type PrecompileWeights<R> = crate::weights::evm_precompiles::HydraWeight<R>;
 /// frontier's default `Dispatch` decode depth
 const DISPATCH_DECODE_LIMIT: u32 = 8;
 
+/// frontier's dispatch precompile, except that the dispatched call is always charged its actual
+/// weight: `Pays::No` waives the fee of a signed extrinsic, not the block time of a call made here
 fn dispatch<R>(handle: &mut impl PrecompileHandle) -> PrecompileResult
 where
 	R: pallet_evm::Config,
 	R::AddressMapping: AddressMapping<<R as frame_system::Config>::AccountId>,
-	<R as frame_system::Config>::RuntimeCall: GetDispatchInfo + Decode,
-	pallet_evm_precompile_dispatch::Dispatch<R>: Precompile,
+	<R as frame_system::Config>::RuntimeCall: Dispatchable<PostInfo = PostDispatchInfo> + GetDispatchInfo + Decode,
+	<<R as frame_system::Config>::RuntimeCall as Dispatchable>::RuntimeOrigin: From<Option<pallet_evm::AccountIdOf<R>>>,
 {
-	// address mapping plus the two nonce reads around the dispatch
-	handle.record_cost(substrate::RuntimeHelper::<R>::db_read_gas_cost().saturating_mul(3))?;
-	let caller_account = <R::AddressMapping as AddressMapping<<R as frame_system::Config>::AccountId>>::into_account_id(
-		handle.context().caller,
-	);
+	// both address mappings plus the two nonce reads around the dispatch
+	substrate::RuntimeHelper::<R>::record_read::<pallet_evm_accounts::AccountExtension<crate::Runtime>>(handle)?;
+	substrate::RuntimeHelper::<R>::record_read::<pallet_evm_accounts::AccountExtension<crate::Runtime>>(handle)?;
+	substrate::RuntimeHelper::<R>::record_read::<frame_system::Account<crate::Runtime>>(handle)?;
+	substrate::RuntimeHelper::<R>::record_read::<frame_system::Account<crate::Runtime>>(handle)?;
+
+	let call =
+		<R as frame_system::Config>::RuntimeCall::decode_with_depth_limit(DISPATCH_DECODE_LIMIT, &mut handle.input())
+			.map_err(|_| PrecompileFailure::Error {
+			exit_status: ExitError::Other("decode failed".into()),
+		})?;
+	let info = call.get_dispatch_info();
+	if !(info.pays_fee == Pays::Yes && info.class == DispatchClass::Normal) {
+		return Err(PrecompileFailure::Error {
+			exit_status: ExitError::Other("invalid call".into()),
+		});
+	}
+	let declared = info.total_weight();
+	if let Some(gas) = handle.gas_limit() {
+		let affordable = <R::GasWeightMapping as pallet_evm::GasWeightMapping>::gas_to_weight(gas, false);
+		if declared.ref_time() > affordable.ref_time() {
+			return Err(PrecompileFailure::Error {
+				exit_status: ExitError::OutOfGas,
+			});
+		}
+	}
+	handle.record_external_cost(Some(declared.ref_time()), Some(declared.proof_size()), None)?;
+
+	let caller = handle.context().caller;
+	let origin = <R::AddressMapping as AddressMapping<pallet_evm::AccountIdOf<R>>>::into_account_id(caller);
+	let caller_account =
+		<R::AddressMapping as AddressMapping<<R as frame_system::Config>::AccountId>>::into_account_id(caller);
 	let original_nonce = frame_system::Pallet::<R>::account_nonce(caller_account.clone());
 
-	let gas_before = handle.remaining_gas();
-	let result = pallet_evm_precompile_dispatch::Dispatch::<R>::execute(handle);
-	if result.is_ok() && handle.remaining_gas() == gas_before {
-		// frontier records no gas for calls that return `Pays::No`
-		let declared = <R as frame_system::Config>::RuntimeCall::decode_with_depth_limit(
-			DISPATCH_DECODE_LIMIT,
-			&mut handle.input(),
-		)
-		.map(|call| call.get_dispatch_info().total_weight())
-		.unwrap_or_default();
-		handle.record_cost(<R::GasWeightMapping as pallet_evm::GasWeightMapping>::weight_to_gas(
-			declared,
-		))?;
-	}
+	let post_info = call
+		.dispatch(Some(origin).into())
+		.map_err(|e| PrecompileFailure::Error {
+			exit_status: ExitError::Other(
+				smallvec::alloc::format!("dispatch execution failed: {}", <&'static str>::from(e)).into(),
+			),
+		})?;
+	let actual = post_info.calc_actual_weight(&info);
+	handle.record_cost(<R::GasWeightMapping as pallet_evm::GasWeightMapping>::weight_to_gas(
+		actual,
+	))?;
+	handle.refund_external_cost(
+		Some(declared.ref_time().saturating_sub(actual.ref_time())),
+		Some(declared.proof_size().saturating_sub(actual.proof_size())),
+	);
 
 	let nonce_after = frame_system::Pallet::<R>::account_nonce(caller_account.clone());
 	if nonce_after > original_nonce {
@@ -258,7 +290,30 @@ where
 		}
 	}
 
-	result
+	Ok(PrecompileOutput {
+		exit_status: ExitSucceed::Stopped,
+		output: Default::default(),
+	})
+}
+
+/// proof of resolving the GIGAHDX aToken address: the registry asset entry and its location
+pub struct TokenLookupProof;
+
+impl Get<u64> for TokenLookupProof {
+	fn get() -> u64 {
+		substrate::storage_proof_size::<pallet_asset_registry::Assets<crate::Runtime>>().saturating_add(
+			substrate::storage_proof_size::<pallet_asset_registry::AssetLocations<crate::Runtime>>(),
+		)
+	}
+}
+
+/// proof of mapping an evm address to its account
+pub struct AccountMappingProof;
+
+impl Get<u64> for AccountMappingProof {
+	fn get() -> u64 {
+		substrate::storage_proof_size::<pallet_evm_accounts::AccountExtension<crate::Runtime>>()
+	}
 }
 
 // must list every address `execute` serves

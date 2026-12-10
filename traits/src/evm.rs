@@ -143,3 +143,98 @@ pub trait EvmFeePayerSupport {
 	fn set_fee_payer(payer: Self::AccountId) -> Option<Self::AccountId>;
 	fn clear_fee_payer() -> Option<Self::AccountId>;
 }
+
+/// what the evm calls nested inside a runtime call used
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NestedEvmUsage {
+	/// standard gas, without proof-size gas
+	pub gas: u64,
+	/// gas as ref time plus the measured proof size
+	pub weight: frame_support::weights::Weight,
+	/// a nested call ran out of gas because the budget capped its limit
+	pub out_of_budget: bool,
+}
+
+/// meters evm calls nested in runtime code, such as the erc20 calls behind a contract-bound asset
+pub mod nested_evm {
+	use super::NestedEvmUsage;
+	use frame_support::weights::Weight;
+
+	#[derive(Default)]
+	struct Meter {
+		usage: NestedEvmUsage,
+		budget: Option<u64>,
+	}
+
+	environmental::environmental!(meter: Meter);
+
+	/// runs `f` and returns what the nested evm calls inside it used; `gas_budget` caps their total
+	/// gas. meters nest and only the innermost one records
+	pub fn meter<R>(gas_budget: Option<u64>, f: impl FnOnce() -> R) -> (R, NestedEvmUsage) {
+		let mut state = Meter {
+			budget: gas_budget,
+			..Default::default()
+		};
+		let result = meter::using(&mut state, f);
+		(result, state.usage)
+	}
+
+	/// the gas limit a nested call may use under the active budget, and whether the budget lowered it
+	pub fn cap_gas_limit(gas_limit: u64) -> (u64, bool) {
+		meter::with(|m| match m.budget {
+			Some(budget) if budget < gas_limit => (budget, true),
+			_ => (gas_limit, false),
+		})
+		.unwrap_or((gas_limit, false))
+	}
+
+	/// records a finished nested call
+	pub fn record(gas: u64, weight: Weight, out_of_budget: bool) {
+		meter::with(|m| {
+			m.usage.gas = m.usage.gas.saturating_add(gas);
+			m.usage.weight = m.usage.weight.saturating_add(weight);
+			m.usage.out_of_budget |= out_of_budget;
+			if let Some(budget) = m.budget.as_mut() {
+				*budget = budget.saturating_sub(gas);
+			}
+		});
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+
+		#[test]
+		fn meter_caps_nested_calls_and_tracks_the_budget() {
+			let (_, usage) = meter(Some(150_000), || {
+				assert_eq!(cap_gas_limit(100_000), (100_000, false));
+				record(60_000, Weight::from_parts(1, 10), false);
+				assert_eq!(cap_gas_limit(100_000), (90_000, true));
+				record(90_000, Weight::from_parts(2, 20), true);
+				assert_eq!(cap_gas_limit(100_000), (0, true));
+			});
+			assert_eq!(usage.gas, 150_000);
+			assert_eq!(usage.weight, Weight::from_parts(3, 30));
+			assert!(usage.out_of_budget);
+		}
+
+		#[test]
+		fn inner_meter_shadows_the_outer_one() {
+			let (inner, outer) = meter(Some(10), || {
+				let (_, inner) = meter(None, || {
+					assert_eq!(cap_gas_limit(1_000), (1_000, false));
+					record(500, Weight::zero(), false);
+				});
+				inner
+			});
+			assert_eq!(inner.gas, 500);
+			assert_eq!(outer.gas, 0);
+		}
+
+		#[test]
+		fn no_meter_means_no_cap() {
+			assert_eq!(cap_gas_limit(400_000), (400_000, false));
+			record(1, Weight::zero(), false);
+		}
+	}
+}

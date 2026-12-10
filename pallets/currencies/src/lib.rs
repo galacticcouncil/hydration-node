@@ -39,6 +39,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(clippy::unused_unit)]
 #![allow(clippy::manual_inspect)]
+#![allow(clippy::useless_conversion)]
 
 use codec::Codec;
 use frame_support::{
@@ -51,7 +52,7 @@ use frame_support::{
 	},
 };
 use frame_system::{ensure_root, ensure_signed, pallet_prelude::*};
-use hydradx_traits::{AssetKind, BoundErc20};
+use hydradx_traits::{evm::nested_evm, AssetKind, BoundErc20};
 use orml_traits::{
 	arithmetic::{Signed, SimpleArithmetic},
 	currency::{OnTransfer, TransferAll},
@@ -123,6 +124,10 @@ pub mod module {
 		/// Egress handler for tracking token outflows.
 		type EgressHandler: AssetWithdrawHandler<Self::AccountId, CurrencyIdOf<Self>, BalanceOf<Self>>;
 
+		/// upper bound of the contract call behind a transfer of a contract-bound asset
+		#[pallet::constant]
+		type BoundErc20TransferMaxWeight: Get<Weight>;
+
 		/// Weight information for extrinsics in this module.
 		type WeightInfo: WeightInfo;
 	}
@@ -184,23 +189,28 @@ pub mod module {
 		/// The dispatch origin for this call must be `Signed` by the
 		/// transactor.
 		#[pallet::call_index(0)]
-		#[pallet::weight(T::WeightInfo::transfer_non_native_currency())]
+		#[pallet::weight(Pallet::<T>::transfer_weight(*currency_id))]
 		pub fn transfer(
 			origin: OriginFor<T>,
 			dest: <T::Lookup as StaticLookup>::Source,
 			currency_id: CurrencyIdOf<T>,
 			#[pallet::compact] amount: BalanceOf<T>,
-		) -> DispatchResult {
+		) -> DispatchResultWithPostInfo {
 			let from = ensure_signed(origin)?;
 			let to = T::Lookup::lookup(dest)?;
-			<Self as MultiCurrency<T::AccountId>>::transfer(
-				currency_id,
-				&from,
-				&to,
-				amount,
-				ExistenceRequirement::AllowDeath,
-			)?;
-			Ok(())
+			// the benchmark covers the substrate side; a bound asset's contract call is metered
+			let (result, nested) = nested_evm::meter(None, || {
+				<Self as MultiCurrency<T::AccountId>>::transfer(
+					currency_id,
+					&from,
+					&to,
+					amount,
+					ExistenceRequirement::AllowDeath,
+				)
+			});
+			// a failed transfer pays the declared upper bound
+			result?;
+			Ok(Some(T::WeightInfo::transfer_non_native_currency().saturating_add(nested.weight)).into())
 		}
 
 		/// Transfer some native currency to another account.
@@ -242,6 +252,18 @@ pub mod module {
 			let dest = T::Lookup::lookup(who)?;
 			<Self as MultiCurrencyExtended<T::AccountId>>::update_balance(currency_id, &dest, amount)?;
 			Ok(())
+		}
+	}
+}
+
+impl<T: Config> Pallet<T> {
+	/// declared weight of `transfer`: a contract-bound asset may also run its contract call
+	pub fn transfer_weight(currency_id: CurrencyIdOf<T>) -> Weight {
+		let substrate = T::WeightInfo::transfer_non_native_currency();
+		if T::BoundErc20::contract_address(currency_id).is_some() {
+			substrate.saturating_add(T::BoundErc20TransferMaxWeight::get())
+		} else {
+			substrate
 		}
 	}
 }

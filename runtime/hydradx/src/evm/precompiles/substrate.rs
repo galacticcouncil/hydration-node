@@ -30,12 +30,22 @@ use {
 	frame_support::{
 		dispatch::{GetDispatchInfo, PostDispatchInfo},
 		sp_runtime::traits::Dispatchable,
-		traits::Get,
+		traits::{Get, StorageInfoTrait},
 		weights::Weight,
 	},
 	pallet_evm::GasWeightMapping,
 	pallet_evm::{ExitError, PrecompileFailure, PrecompileHandle},
 };
+
+/// largest proof of one entry of `S`: the 32-byte pallet and item prefix, the hashed key and the value
+pub fn storage_proof_size<S: StorageInfoTrait>() -> u64 {
+	S::storage_info()
+		.iter()
+		.filter_map(|info| info.max_size)
+		.map(|size| u64::from(size).saturating_add(32))
+		.max()
+		.unwrap_or_default()
+}
 
 /// Helper functions requiring a Substrate runtime.
 /// This runtime must of course implement `pallet_evm::Config`.
@@ -112,5 +122,16 @@ where
 	pub fn record_weight(handle: &mut impl PrecompileHandle, weight: Weight) -> Result<(), ExitError> {
 		handle.record_cost(<Runtime as pallet_evm::Config>::GasWeightMapping::weight_to_gas(weight))?;
 		handle.record_external_cost(None, Some(weight.proof_size()), None)
+	}
+
+	/// charges one read of a storage item: read time as gas, its key and largest value as proof
+	pub fn record_read<S: StorageInfoTrait>(handle: &mut impl PrecompileHandle) -> Result<(), ExitError> {
+		Self::record_read_of(handle, storage_proof_size::<S>())
+	}
+
+	/// charges one read whose proof is at most `proof_size` bytes
+	pub fn record_read_of(handle: &mut impl PrecompileHandle, proof_size: u64) -> Result<(), ExitError> {
+		handle.record_cost(Self::db_read_gas_cost())?;
+		handle.record_external_cost(None, Some(proof_size), None)
 	}
 }

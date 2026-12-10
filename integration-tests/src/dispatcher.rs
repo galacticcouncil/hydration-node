@@ -10,7 +10,7 @@ use hydradx_runtime::evm::precompiles::{HydraDXPrecompiles, DISPATCH_ADDR};
 use hydradx_runtime::evm::WethAssetId;
 use hydradx_runtime::*;
 use orml_traits::MultiCurrency;
-use pallet_evm::{ExitReason, ExitSucceed};
+use pallet_evm::{ExitReason, ExitSucceed, GasWeightMapping};
 use pallet_evm_accounts::EvmNonceProvider;
 use pallet_transaction_multi_payment::EVMPermit;
 use pallet_transaction_payment::ChargeTransactionPayment;
@@ -190,6 +190,13 @@ fn dispatch_with_extra_gas_should_pay_for_extra_gas_used_when_it_is_not_used() {
 		});
 		let info = dispatch_call.get_dispatch_info();
 		let info_len = dispatch_call.encoded_size();
+		let inner_weight = frame_support::storage::with_transaction(|| {
+			let inner = batch.clone().dispatch(RuntimeOrigin::signed(ALICE.into()));
+			sp_runtime::TransactionOutcome::Rollback(Ok::<_, sp_runtime::DispatchError>(
+				inner.expect("batch dispatches").actual_weight,
+			))
+		})
+		.unwrap();
 
 		let initial_alice_hdx_balance = Currencies::free_balance(HDX, &ALICE.into());
 		let pre = pallet_transaction_payment::ChargeTransactionPayment::<hydradx_runtime::Runtime>::from(0)
@@ -198,6 +205,15 @@ fn dispatch_with_extra_gas_should_pay_for_extra_gas_used_when_it_is_not_used() {
 		let (pre_data, _origin) = pre.unwrap();
 		let result = dispatch_call.dispatch(RuntimeOrigin::signed(ALICE.into()));
 		assert_ok!(result);
+		assert_eq!(
+			result.unwrap().actual_weight,
+			inner_weight.map(
+				|w| w.saturating_add(<Runtime as pallet_evm::Config>::GasWeightMapping::gas_to_weight(
+					50_000, true
+				))
+			),
+			"unused extra gas should still be paid"
+		);
 		assert_ok!(ChargeTransactionPayment::<Runtime>::post_dispatch(
 			pre_data,
 			&info,
@@ -246,9 +262,9 @@ fn dispatch_with_extra_gas_should_pay_for_extra_gas_used_when_it_is_not_used() {
 
 		let alice_balance_final = Currencies::free_balance(HDX, &ALICE.into());
 		let gas_eater_paid_fee = initial_alice_hdx_balance - alice_balance_final;
-		assert_eq!(
-			gas_eater_paid_fee, hydra_paid_fee,
-			"GasEater transfer should cost the same as HydraToken transfer: {gas_eater_paid_fee:?} == {hydra_paid_fee:?}"
+		assert!(
+			gas_eater_paid_fee > hydra_paid_fee,
+			"GasEater burns more gas than HydraToken, so its transfer should cost more: {gas_eater_paid_fee:?} > {hydra_paid_fee:?}"
 		);
 	});
 }

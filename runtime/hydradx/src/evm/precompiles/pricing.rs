@@ -43,6 +43,12 @@ pub trait WeightInfo {
 	fn bn128_mul() -> Weight;
 	fn bn128_pairing(n: u32) -> Weight;
 	fn blake2f(r: u32) -> Weight;
+	/// `MultiCurrency` calls behind the asset erc20 precompiles, circuit-breaker hooks included;
+	/// the contract call of a bound asset is metered on top
+	fn currency_transfer_native() -> Weight;
+	fn currency_transfer() -> Weight;
+	fn currency_deposit() -> Weight;
+	fn currency_withdraw() -> Weight;
 }
 
 /// frontier's modexp, charged at least the benchmarked weight for odd moduli longer than 32 bytes
@@ -252,6 +258,18 @@ mod tests {
 		}
 		fn blake2f(r: u32) -> Weight {
 			Weight::from_parts(1_480_121 + 29_667 * u64::from(r), 0)
+		}
+		fn currency_transfer_native() -> Weight {
+			Weight::zero()
+		}
+		fn currency_transfer() -> Weight {
+			Weight::zero()
+		}
+		fn currency_deposit() -> Weight {
+			Weight::zero()
+		}
+		fn currency_withdraw() -> Weight {
+			Weight::zero()
 		}
 	}
 

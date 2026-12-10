@@ -16,7 +16,7 @@ use hydra_dx_math::support::rational::{round_to_rational, Rounding};
 use hydradx_adapters::OraclePriceProvider;
 use hydradx_traits::{
 	oracle::PriceOracle,
-	router::{AssetPair, RouteProvider},
+	router::{AssetPair, PoolType, RouteProvider},
 	AggregatedPriceOracle, Inspect, OraclePeriod, Source,
 };
 use num_enum::{IntoPrimitive, TryFromPrimitive};
@@ -121,7 +121,8 @@ where
 		handle: &mut impl PrecompileHandle,
 	) -> PrecompileResult {
 		// decimals of both assets
-		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost().saturating_mul(2))?;
+		RuntimeHelper::<Runtime>::record_read::<pallet_asset_registry::Assets<crate::Runtime>>(handle)?;
+		RuntimeHelper::<Runtime>::record_read::<pallet_asset_registry::Assets<crate::Runtime>>(handle)?;
 
 		// Parse input
 		let input = handle.read_input()?;
@@ -129,13 +130,21 @@ where
 
 		// In case of empty source, we retrieve onchain route
 		let price = if source == EMPTY_SOURCE {
-			handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+			RuntimeHelper::<Runtime>::record_read::<pallet_route_executor::Routes<crate::Runtime>>(handle)?;
 			let route = Router::get_route(AssetPair {
 				asset_in: asset_id_a,
 				asset_out: asset_id_b,
 			});
-			// an omnipool hop reads two entries, any other hop one
-			Self::charge_oracle_entries(handle, 2 * route.len() as u64)?;
+			// mirrors `OraclePriceProvider::price`
+			let entries = route
+				.iter()
+				.map(|trade| match trade.pool {
+					PoolType::Omnipool | PoolType::Stableswap(_) => 2,
+					PoolType::XYK | PoolType::UniswapV3(_) => 1,
+					PoolType::Aave | PoolType::LBP | PoolType::HSM => 0,
+				})
+				.sum();
+			Self::charge_oracle_entries(handle, entries)?;
 			let price = OraclePriceProvider::<AssetId, EmaOracle, LRNA>::price(&route, period).ok_or(
 				PrecompileFailure::Error {
 					exit_status: pallet_evm::ExitError::Other("Price not available".into()),
@@ -173,7 +182,12 @@ where
 		}
 		// pallet-gigahdx floors the rate at 1.0 so AAVE never sees a sub-1 reading.
 		else if source == GIGAHDX_SOURCE {
-			handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost().saturating_mul(3))?;
+			// stHDX issuance behind its registry lookup, `TotalLocked` and the gigapot balance
+			RuntimeHelper::<Runtime>::record_read::<pallet_asset_registry::Assets<crate::Runtime>>(handle)?;
+			RuntimeHelper::<Runtime>::record_read::<pallet_asset_registry::AssetLocations<crate::Runtime>>(handle)?;
+			RuntimeHelper::<Runtime>::record_read::<orml_tokens::TotalIssuance<crate::Runtime>>(handle)?;
+			RuntimeHelper::<Runtime>::record_read::<pallet_gigahdx::TotalLocked<crate::Runtime>>(handle)?;
+			RuntimeHelper::<Runtime>::record_read::<frame_system::Account<crate::Runtime>>(handle)?;
 			let rate = pallet_gigahdx::Pallet::<Runtime>::exchange_rate();
 			Price { n: rate.n, d: rate.d }
 		} else {
