@@ -10,8 +10,9 @@ use hydradx_runtime::{ice_simulator_provider, Currencies, Omnipool, Runtime, Run
 use hydradx_traits::amm::AmmSimulator;
 use ice_support::{Balance, SolverMode};
 use orml_traits::MultiCurrency;
-use pallet_omnipool::types::SlipFeeLevels;
+use pallet_omnipool::types::{SlipFeeConfig, SlipFeeLevels};
 use primitives::AccountId;
+use sp_runtime::Permill;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use xcm_emulator::Network;
@@ -632,4 +633,59 @@ fn solution_should_execute_when_bought_asset_has_lowered_out_level() {
 fn solution_should_execute_when_bought_asset_has_raised_out_level() {
 	TestNet::reset();
 	assert_ok!(submit_bnc_buys((10, 200), keep_levels));
+}
+
+const CAP: Permill = Permill::from_percent(5);
+const RAISED_CAP: Permill = Permill::from_percent(90);
+
+fn set_cap(max_slip_fee: Permill) {
+	assert_ok!(Omnipool::set_slip_fee(
+		RuntimeOrigin::root(),
+		Some(SlipFeeConfig { max_slip_fee })
+	));
+}
+
+/// vDOT sold for about 3% of its hub reserve: a rate above the 5% cap at in level 255, below it at 100.
+#[test]
+fn simulate_sell_should_match_pallet_when_raised_in_level_makes_cap_bind() {
+	TestNet::reset();
+	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
+		let amount = Omnipool::load_asset_state(VDOT).unwrap().reserve * 3 / 97;
+		let sell = |vdot: (u8, u8), cap| {
+			rollback(|| {
+				set_cap(cap);
+				set_levels(VDOT, vdot.0, vdot.1);
+				set_levels(BNC, 0, 0);
+				sell_in_one_block(&[(VDOT, BNC, amount)])[0]
+			})
+		};
+		let capped = sell((255, 10), CAP);
+		assert_eq!(capped.0, capped.1);
+		assert_ne!(capped, sell((255, 10), RAISED_CAP));
+		assert_eq!(sell((100, 10), CAP), sell((100, 10), RAISED_CAP));
+		assert_eq!((amount, capped.1), (28_959_736_724_295, 176_412_744_956_560_337));
+	});
+}
+
+/// BNC bought for about 3% of its hub reserve: a rate above the 5% cap at out level 255, below it at 100.
+#[test]
+fn simulate_buy_should_match_pallet_when_raised_out_level_makes_cap_bind() {
+	TestNet::reset();
+	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
+		let amount_out = Omnipool::load_asset_state(BNC).unwrap().reserve * 3 / 103;
+		let endowment = Omnipool::load_asset_state(VDOT).unwrap().reserve;
+		let buy_bnc = |bnc: (u8, u8), cap| {
+			rollback(|| {
+				set_cap(cap);
+				set_levels(BNC, bnc.0, bnc.1);
+				set_levels(VDOT, 0, 0);
+				buy(VDOT, BNC, amount_out, endowment)
+			})
+		};
+		let capped = buy_bnc((10, 255), CAP);
+		assert_eq!(capped.0, capped.1);
+		assert_ne!(capped, buy_bnc((10, 255), RAISED_CAP));
+		assert_eq!(buy_bnc((10, 100), CAP), buy_bnc((10, 100), RAISED_CAP));
+		assert_eq!((amount_out, capped.1), (139_393_979_689_252_183, 22_548_641_156_745));
+	});
 }

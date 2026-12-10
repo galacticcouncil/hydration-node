@@ -971,3 +971,184 @@ fn figures_should_match_pinned_values_when_hdx_is_bought() {
 		],
 	);
 }
+
+// ---------------------------------------------------------------------------
+// Cap binding through the level of the asset's role
+// ---------------------------------------------------------------------------
+
+const CAP_10: Permill = Permill::from_percent(10);
+const CAP_20: Permill = Permill::from_percent(20);
+
+/// About 101.8 hub asset leaves TOKEN: a rate above 20% on 509.8 (level 255), below 10% on 1300 (level 100).
+const SELL_TOKEN_CAPPED: Swap = sell(TOKEN, HDX, 170 * ONE);
+/// About 99 hub asset enters TOKEN: a rate above 10% on 509.8, below 10% on 1300.
+const SELL_HDX_FOR_TOKEN_CAPPED: Swap = sell(HDX, TOKEN, 100 * ONE);
+const BUY_TOKEN_CAPPED: Swap = buy(HDX, TOKEN, 128 * ONE);
+const SELL_HUB_FOR_TOKEN_CAPPED: Swap = sell(LRNA, TOKEN, 100 * ONE);
+
+/// HDX charges nothing on its side of the trade, so the protocol fee is TOKEN's slip fee alone.
+fn token_only(swap: Swap, level_in: u8, level_out: u8) -> Vec<(AssetId, u8, u8)> {
+	let hdx = if swap.asset_in == HDX {
+		(HDX, 0, 100)
+	} else {
+		(HDX, 100, 0)
+	};
+	vec![(TOKEN, level_in, level_out), hdx]
+}
+
+fn last_hub_amount_in() -> Balance {
+	System::events()
+		.into_iter()
+		.rev()
+		.find_map(|record| match record.event {
+			RuntimeEvent::Omnipool(Event::SellExecuted { hub_amount_in, .. })
+			| RuntimeEvent::Omnipool(Event::BuyExecuted { hub_amount_in, .. }) => Some(hub_amount_in),
+			_ => None,
+		})
+		.expect("trade event")
+}
+
+/// (amount, protocol fee, hub asset taken from `swap.asset_in`: the event's hub amount in, or the trader's hub asset
+/// spent when selling hub asset).
+fn run_with_hub_in(cap: Permill, levels: &[(AssetId, u8, u8)], swap: Swap) -> (Balance, Balance, Balance) {
+	let mut result = (0, 0, 0);
+	ext().execute_with(|| {
+		enable_slip_fee(cap);
+		for &(asset_id, level_in, level_out) in levels {
+			set_levels(asset_id, level_in, level_out);
+		}
+		let hub_before = Tokens::free_balance(LRNA, &TRADER);
+		let (amount, fee) = swap.execute().expect("trade");
+		let hub_in = if swap.asset_in == LRNA {
+			hub_before - Tokens::free_balance(LRNA, &TRADER)
+		} else {
+			last_hub_amount_in()
+		};
+		result = (amount, fee, hub_in);
+	});
+	result
+}
+
+/// TOKEN at (`level_in`, `level_out`) charges exactly `CAP_10` of the hub amount; it equals TOKEN with both levels
+/// at 255 and differs from both at 100, where the cap does not bind.
+fn assert_capped(swap: Swap, level_in: u8, level_out: u8, pinned: (Balance, Balance, Balance)) {
+	let levels = token_only(swap, level_in, level_out);
+	let (amount, fee, hub_in) = run_with_hub_in(CAP_10, &levels, swap);
+	assert_eq!(fee, CAP_10.mul_floor(hub_in));
+	assert_eq!((amount, fee, hub_in), pinned);
+	assert_eq!(
+		run_with_cap(CAP_10, &token_only(swap, 255, 255), swap),
+		Ok((amount, fee))
+	);
+	let full = run_with_cap(CAP_10, &token_only(swap, 100, 100), swap);
+	assert_ne!(full, Ok((amount, fee)));
+	assert_eq!(full, run_with_cap(Permill::one(), &token_only(swap, 100, 100), swap));
+}
+
+/// TOKEN at (`level_in`, `level_out`) gives the same result as with a 100% cap and as with both levels at 100.
+fn assert_not_capped(swap: Swap, level_in: u8, level_out: u8, pinned: (Balance, Balance)) {
+	let levels = token_only(swap, level_in, level_out);
+	let result = run_with_cap(CAP_10, &levels, swap);
+	assert_eq!(result, run_with_cap(Permill::one(), &levels, swap));
+	assert_eq!(result, run_with_cap(CAP_10, &token_only(swap, 100, 100), swap));
+	assert_eq!(result, Ok(pinned));
+}
+
+#[test]
+fn sell_should_charge_capped_fee_when_in_level_raises_rate_above_cap() {
+	assert_capped(
+		SELL_TOKEN_CAPPED,
+		255,
+		100,
+		(90_826_479_868_851, 10_184_331_797_235, 101_843_317_972_350),
+	);
+}
+
+#[test]
+fn sell_should_charge_capped_fee_when_out_level_raises_rate_above_cap() {
+	assert_capped(
+		SELL_HDX_FOR_TOKEN_CAPPED,
+		100,
+		255,
+		(128_296_507_483_964, 9_900_990_099_009, 99_009_900_990_099),
+	);
+}
+
+#[test]
+fn buy_should_charge_capped_fee_when_out_level_raises_rate_above_cap() {
+	assert_capped(
+		BUY_TOKEN_CAPPED,
+		100,
+		255,
+		(99_750_623_441_397, 9_876_543_209_876, 98_765_432_098_765),
+	);
+}
+
+#[test]
+fn sell_should_not_cap_fee_when_only_out_level_of_sold_asset_is_raised() {
+	assert_not_capped(SELL_TOKEN_CAPPED, 100, 255, (92_326_278_415_220, 8_656_682_027_649));
+}
+
+#[test]
+fn sell_should_not_cap_fee_when_only_in_level_of_bought_asset_is_raised() {
+	assert_not_capped(
+		SELL_HDX_FOR_TOKEN_CAPPED,
+		255,
+		100,
+		(132_187_706_543_292, 7_007_070_133_764),
+	);
+}
+
+#[test]
+fn buy_should_not_cap_fee_when_only_in_level_of_bought_asset_is_raised() {
+	assert_not_capped(BUY_TOKEN_CAPPED, 255, 100, (96_331_974_805_485, 6_523_955_147_808));
+}
+
+#[test]
+fn sell_should_charge_current_cap_when_cap_changes_and_in_level_binds() {
+	let levels = token_only(SELL_TOKEN_CAPPED, 255, 100);
+	let at_10 = run_with_hub_in(CAP_10, &levels, SELL_TOKEN_CAPPED);
+	let at_20 = run_with_hub_in(CAP_20, &levels, SELL_TOKEN_CAPPED);
+	assert_eq!(at_10.2, at_20.2);
+	assert_eq!(
+		(at_10.1, at_20.1),
+		(CAP_10.mul_floor(at_10.2), CAP_20.mul_floor(at_20.2))
+	);
+	assert!(at_20.1.abs_diff(2 * at_10.1) <= 1);
+	assert_eq!(
+		(at_10, at_20),
+		(
+			(90_826_479_868_851, 10_184_331_797_235, 101_843_317_972_350),
+			(80_816_207_123_527, 20_368_663_594_470, 101_843_317_972_350)
+		)
+	);
+}
+
+#[test]
+fn sell_hub_asset_should_charge_capped_fee_when_out_level_raises_rate_above_cap() {
+	let levels = [(TOKEN, 100, 255)];
+	let (amount, fee, hub_in) = run_with_hub_in(CAP_10, &levels, SELL_HUB_FOR_TOKEN_CAPPED);
+	assert_eq!(hub_in, SELL_HUB_FOR_TOKEN_CAPPED.amount);
+	assert_eq!(fee, CAP_10.mul_floor(hub_in));
+	assert_eq!((amount, fee), (129_496_402_877_697, 10_000_000_000_000));
+	assert_eq!(
+		run_with_cap(CAP_10, &[(TOKEN, 255, 255)], SELL_HUB_FOR_TOKEN_CAPPED),
+		Ok((amount, fee))
+	);
+	assert_ne!(
+		run_with_cap(CAP_10, &[(TOKEN, 100, 100)], SELL_HUB_FOR_TOKEN_CAPPED),
+		Ok((amount, fee))
+	);
+}
+
+#[test]
+fn sell_hub_asset_should_not_cap_fee_when_only_in_level_is_raised() {
+	let levels = [(TOKEN, 255, 100)];
+	let result = run_with_cap(CAP_10, &levels, SELL_HUB_FOR_TOKEN_CAPPED);
+	assert_eq!(result, run_with_cap(Permill::one(), &levels, SELL_HUB_FOR_TOKEN_CAPPED));
+	assert_eq!(
+		result,
+		run_with_cap(CAP_10, &[(TOKEN, 100, 100)], SELL_HUB_FOR_TOKEN_CAPPED)
+	);
+	assert_eq!(result, Ok((133_333_333_333_333, 7_142_857_142_857)));
+}
