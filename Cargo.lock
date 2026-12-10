@@ -5732,7 +5732,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx"
-version = "15.9.4"
+version = "15.9.5"
 dependencies = [
  "amm-simulator",
  "async-trait",
@@ -11551,7 +11551,7 @@ dependencies = [
 
 [[package]]
 name = "pepl-worker"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "amm-simulator",
  "clap",
@@ -11598,7 +11598,7 @@ dependencies = [
 
 [[package]]
 name = "pepl-worker-support"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ethabi",
  "evm",

@@ -78,6 +78,9 @@ type ParachainBackend = TFullBackend<Block>;
 type ParachainBlockImport =
 	TParachainBlockImport<Block, SlotBasedBlockImport<Block, Arc<ParachainClient>, ParachainClient>, ParachainBackend>;
 
+// Updating the file is not enough. The client needs to be rebuilt.
+const TX_PRIORITY_JSON: &str = include_str!("./tx_priority.json");
+
 pub struct TxDetailProvider;
 impl TransactionDetailProvider for TxDetailProvider {
 	type Block = Block;
@@ -106,7 +109,7 @@ impl TransactionDetailProvider for TxDetailProvider {
 						extrinsic: call_metadata.function_name,
 						transaction_data: Some(TransactionTypeDetail::Evm(EvmTransactionDetail {
 							call_address: maybe_call_address,
-							signer: signer,
+							signer: pepl_worker::priority_signer(transaction, signer),
 						})),
 					})
 				} else {
@@ -188,7 +191,7 @@ pub fn new_partial(
 	let tx_priority_json = if no_tx_priority_override {
 		None
 	} else {
-		Some(include_str!("./tx_priority.json"))
+		Some(TX_PRIORITY_JSON)
 	};
 
 	let (client, backend, keystore_container, task_manager) =
@@ -414,6 +417,7 @@ async fn start_node_impl(
 			let cache_path = liquidation_worker_config.resolve_borrower_cache_path(&base_path_for_pepl);
 			let mut worker_cfg: pepl_worker::LiquidationTaskConfig = liquidation_worker_config.into();
 			worker_cfg.borrower_cache_path = cache_path;
+			worker_cfg.gate_oracles = pepl_worker::gate_oracles_from_priority_json(TX_PRIORITY_JSON);
 
 			let task = LiquidationTask::new(RuntimeClient::new(client.clone()), transaction_pool.clone(), worker_cfg);
 			pepl_status = Some(task.status.clone());

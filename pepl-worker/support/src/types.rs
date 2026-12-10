@@ -393,6 +393,15 @@ impl Reserve {
 	}
 }
 
+/// Reserves whose price reads through a gated oracle, read in the same scan as the money market.
+#[derive(Eq, PartialEq, Clone, Default, RuntimeDebug)]
+pub struct GateMap {
+	/// reserve → gate
+	pub reserves: HashMap<EvmAddress, EvmAddress>,
+	/// gate → `latestAnswer()`, the denominator a poke's new price is scaled against
+	pub answers: HashMap<EvmAddress, U256>,
+}
+
 /// Captures the state of the money market related to liquidations.
 /// The state is not automatically updated. Any change in the chain can invalidate the data stored in the struct.
 #[derive(Eq, PartialEq, Clone, RuntimeDebug)]

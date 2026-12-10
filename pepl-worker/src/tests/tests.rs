@@ -838,6 +838,7 @@ fn apply_oracle_updates_should_reprice_direct_and_derived_reserves() {
 		&[("dot".to_string(), U256::from(150u32))],
 		&[],
 		&HashMap::new(),
+		&GateMap::default(),
 	);
 	assert!(decisions.is_empty());
 
@@ -861,6 +862,7 @@ fn apply_oracle_updates_should_reprice_derived_reserve_when_base_is_on_another_m
 		&[("hdx".to_string(), U256::from(150u32))],
 		&[],
 		&base_prices,
+		&GateMap::default(),
 	);
 	assert!(decisions.is_empty());
 
@@ -890,6 +892,7 @@ fn apply_oracle_updates_should_track_the_final_price_when_a_reserve_is_repriced_
 		],
 		&[],
 		&HashMap::new(),
+		&GateMap::default(),
 	);
 
 	assert_eq!(price_of(&mm, "DOT"), U256::from(150u32));
@@ -911,10 +914,388 @@ fn apply_oracle_updates_should_leave_derived_reserve_when_base_price_is_unknown(
 		&[("hdx".to_string(), U256::from(150u32))],
 		&[],
 		&HashMap::new(),
+		&GateMap::default(),
 	);
 	assert!(decisions.is_empty());
 
 	assert_eq!(price_of(&mm, "stHDX"), U256::from(250u32));
+}
+
+mod gated_oracle {
+	use super::*;
+	use ethabi::Token;
+	use pepl_worker_support::traits::{RuntimeApiErr, RuntimeApiProvider};
+	use pepl_worker_support::types::Timestamp;
+	use pepl_worker_support::Function;
+	use sp_core::H160;
+
+	const DOT_GATE: EvmAddress = H160(hex!("27f1b2c4E97f0795CAc1F3b5a963432D0d7585a5"));
+	const USDC_GATE: EvmAddress = H160(hex!("0Ab549550478217a0278Fc537910938Fd5dDBAEb"));
+	const DOT: EvmAddress = H160(hex!("0000000000000000000000000000000100000005"));
+	const VDOT: EvmAddress = H160(hex!("000000000000000000000000000000010000000f"));
+	const ETH: EvmAddress = H160(hex!("0000000000000000000000000000000100000022"));
+	const USDC: EvmAddress = H160(hex!("0000000000000000000000000000000100000016"));
+	const USDC_WH: EvmAddress = H160(hex!("00000000000000000000000000000001000f453e"));
+
+	fn reserve_at(idx: usize, symbol: &str, address: EvmAddress, price: u128) -> pepl_worker_support::types::Reserve {
+		let mut reserve = reserve_named(idx, symbol, 0, price);
+		reserve.address = address;
+		reserve
+	}
+
+	fn gate_map(reserves: &[(EvmAddress, EvmAddress)], answers: &[(EvmAddress, u128)]) -> GateMap {
+		GateMap {
+			reserves: reserves.iter().copied().collect(),
+			answers: answers
+				.iter()
+				.map(|(gate, answer)| (*gate, U256::from(*answer)))
+				.collect(),
+		}
+	}
+
+	fn poke_calldata() -> Vec<u8> {
+		Into::<u32>::into(Function::Poke).to_be_bytes().to_vec()
+	}
+
+	fn legacy_call(to: EvmAddress, input: Vec<u8>, gas_limit: u64, signature_seed: u64) -> Transaction {
+		let signature = ethereum::legacy::TransactionSignature::new(
+			27,
+			H256::from_low_u64_be(signature_seed),
+			H256::from_low_u64_be(signature_seed),
+		)
+		.expect("sig in range");
+		Transaction::Legacy(ethereum::LegacyTransaction {
+			nonce: U256::zero(),
+			gas_price: U256::zero(),
+			gas_limit: U256::from(gas_limit),
+			action: ethereum::TransactionAction::Call(to),
+			value: U256::zero(),
+			input,
+			signature,
+		})
+	}
+
+	fn int_word(price: U256) -> Vec<u8> {
+		ethabi::encode(&[Token::Int(price)])
+	}
+
+	type TestBlock = hydradx_runtime::Block;
+	type TestHash = <TestBlock as BlockT>::Hash;
+
+	/// A gate whose `poke()` costs `poke_gas` and stores `price`.
+	struct PokeApi {
+		poke_gas: u64,
+		price: U256,
+	}
+
+	impl RuntimeApiProvider<TestBlock> for PokeApi {
+		fn call(
+			&self,
+			_block: TestHash,
+			_from: EvmAddress,
+			_to: EvmAddress,
+			data: Vec<u8>,
+			gas_limit: U256,
+		) -> Result<fp_evm::ExecutionInfoV2<Vec<u8>>, RuntimeApiErr> {
+			if data != poke_calldata() {
+				return Err(RuntimeApiErr::Dispatch(sp_runtime::DispatchError::Other(
+					"unexpected call",
+				)));
+			}
+			let (exit_reason, value) = if gas_limit < U256::from(self.poke_gas) {
+				(fp_evm::ExitReason::Error(fp_evm::ExitError::OutOfGas), Vec::new())
+			} else {
+				(
+					fp_evm::ExitReason::Succeed(fp_evm::ExitSucceed::Returned),
+					int_word(self.price),
+				)
+			};
+			Ok(fp_evm::ExecutionInfoV2 {
+				exit_reason,
+				value,
+				used_gas: fp_evm::UsedGas {
+					standard: U256::zero(),
+					effective: U256::zero(),
+				},
+				weight_info: None,
+				logs: Vec::new(),
+			})
+		}
+
+		fn address_to_asset(&self, _block: TestHash, _address: EvmAddress) -> Result<Option<AssetId>, RuntimeApiErr> {
+			Ok(None)
+		}
+
+		fn minimum_balance(&self, _block: TestHash, _asset_id: AssetId) -> Result<Balance, RuntimeApiErr> {
+			Ok(0)
+		}
+
+		fn timestamp(&self, _block: TestHash) -> Option<Timestamp> {
+			None
+		}
+	}
+
+	#[test]
+	fn gate_poke_target_should_return_gate_when_poke_is_sent_to_a_listed_gate_by_any_signer() {
+		let gates = [USDC_GATE, DOT_GATE];
+
+		assert_eq!(
+			gate_poke_target(&legacy_call(DOT_GATE, poke_calldata(), MIN_POKE_GAS_LIMIT, 1), &gates),
+			Some((DOT_GATE, U256::from(MIN_POKE_GAS_LIMIT)))
+		);
+		assert_eq!(
+			gate_poke_target(&legacy_call(DOT_GATE, poke_calldata(), MIN_POKE_GAS_LIMIT, 2), &gates),
+			Some((DOT_GATE, U256::from(MIN_POKE_GAS_LIMIT)))
+		);
+	}
+
+	#[test]
+	fn gate_poke_target_should_return_tx_gas_limit_when_poke_is_sent_to_a_listed_gate() {
+		let tx = legacy_call(DOT_GATE, poke_calldata(), 65_000, 1);
+
+		assert_eq!(
+			gate_poke_target(&tx, &[DOT_GATE]),
+			Some((DOT_GATE, U256::from(65_000u64)))
+		);
+	}
+
+	#[test]
+	fn gate_poke_target_should_return_none_when_gas_limit_is_below_minimum() {
+		let tx = legacy_call(DOT_GATE, poke_calldata(), MIN_POKE_GAS_LIMIT - 1, 1);
+
+		assert_eq!(gate_poke_target(&tx, &[DOT_GATE]), None);
+	}
+
+	#[test]
+	fn gate_poke_target_should_return_none_when_target_is_not_a_listed_gate() {
+		let tx = legacy_call(DOT_GATE, poke_calldata(), MIN_POKE_GAS_LIMIT, 1);
+
+		assert_eq!(gate_poke_target(&tx, &[USDC_GATE]), None);
+	}
+
+	#[test]
+	fn gate_poke_target_should_return_none_when_calldata_is_longer_than_the_poke_selector() {
+		let mut input = poke_calldata();
+		input.push(0);
+		let tx = legacy_call(DOT_GATE, input, MIN_POKE_GAS_LIMIT, 1);
+
+		assert_eq!(gate_poke_target(&tx, &[DOT_GATE]), None);
+	}
+
+	#[test]
+	fn gate_poke_target_should_return_none_when_calldata_is_another_selector() {
+		let input = Into::<u32>::into(Function::LatestAnswer).to_be_bytes().to_vec();
+		let tx = legacy_call(DOT_GATE, input, MIN_POKE_GAS_LIMIT, 1);
+
+		assert_eq!(gate_poke_target(&tx, &[DOT_GATE]), None);
+	}
+
+	#[test]
+	fn decode_poke_price_should_return_price_when_word_is_positive() {
+		assert_eq!(
+			pepl_worker_support::decode_poke_price(&int_word(U256::from(418_895_000u64))),
+			Some(U256::from(418_895_000u64))
+		);
+	}
+
+	#[test]
+	fn decode_poke_price_should_return_none_when_word_is_zero() {
+		assert_eq!(pepl_worker_support::decode_poke_price(&int_word(U256::zero())), None);
+	}
+
+	#[test]
+	fn decode_poke_price_should_return_none_when_word_is_negative() {
+		// int256(-1)
+		assert_eq!(pepl_worker_support::decode_poke_price(&int_word(U256::MAX)), None);
+	}
+
+	#[test]
+	fn decode_poke_price_should_return_none_when_data_is_shorter_than_a_word() {
+		let word = int_word(U256::from(418_895_000u64));
+
+		assert_eq!(pepl_worker_support::decode_poke_price(&word[..31]), None);
+	}
+
+	#[test]
+	fn decode_poke_price_should_return_none_when_data_is_empty() {
+		assert_eq!(pepl_worker_support::decode_poke_price(&[]), None);
+	}
+
+	#[test]
+	fn fetch_poke_price_should_fail_when_tx_gas_limit_is_below_poke_cost() {
+		let api = PokeApi {
+			poke_gas: 78_381,
+			price: U256::from(418_895_000u64),
+		};
+
+		let res = pepl_worker_support::fetch_poke_price(
+			&api,
+			TestHash::default(),
+			contracts::RUNTIME_API_CALLER,
+			DOT_GATE,
+			U256::from(65_000u64),
+		);
+
+		assert!(matches!(
+			res,
+			Err(pepl_worker_support::types::Error::RuntimeApi(
+				RuntimeApiErr::EvmExitReason(fp_evm::ExitReason::Error(fp_evm::ExitError::OutOfGas))
+			))
+		));
+	}
+
+	#[test]
+	fn fetch_poke_price_should_return_price_when_tx_gas_limit_covers_poke_cost() {
+		let api = PokeApi {
+			poke_gas: 78_381,
+			price: U256::from(418_895_000u64),
+		};
+
+		let res = pepl_worker_support::fetch_poke_price(
+			&api,
+			TestHash::default(),
+			contracts::RUNTIME_API_CALLER,
+			DOT_GATE,
+			U256::from(78_381u64),
+		);
+
+		assert_eq!(res.ok(), Some(Some(U256::from(418_895_000u64))));
+	}
+
+	#[test]
+	fn apply_gate_poke_should_set_poke_price_when_reserve_reads_the_gate_directly() {
+		let mut mm = money_market_of(vec![reserve_at(0, "DOT", DOT, 421_000_000)]);
+		let gates = gate_map(&[(DOT, DOT_GATE)], &[(DOT_GATE, 421_000_000)]);
+
+		let decisions = apply_gate_poke_and_decide(
+			&LiquidationTaskConfig::default(),
+			&mut mm,
+			&gates,
+			DOT_GATE,
+			U256::from(418_895_000u64),
+			&[],
+		);
+
+		assert_eq!(decisions, Vec::<Vec<LiquidationDecision>>::new());
+		assert_eq!(price_of(&mm, "DOT"), U256::from(418_895_000u64));
+	}
+
+	#[test]
+	fn apply_gate_poke_should_scale_derived_reserve_by_gate_price_ratio() {
+		let mut mm = money_market_of(vec![reserve_at(0, "vDOT", VDOT, 650_000_000)]);
+		let gates = gate_map(&[(VDOT, DOT_GATE)], &[(DOT_GATE, 421_000_000)]);
+
+		apply_gate_poke_and_decide(
+			&LiquidationTaskConfig::default(),
+			&mut mm,
+			&gates,
+			DOT_GATE,
+			U256::from(418_895_000u64),
+			&[],
+		);
+
+		// 650_000_000 * 418_895_000 / 421_000_000
+		assert_eq!(price_of(&mm, "vDOT"), U256::from(646_750_000u64));
+	}
+
+	#[test]
+	fn apply_gate_poke_should_reprice_both_reserves_when_two_reserves_read_one_gate() {
+		let mut mm = money_market_of(vec![
+			reserve_at(0, "USDC", USDC, 100_000_000),
+			reserve_at(1, "USDC.wh", USDC_WH, 100_000_000),
+		]);
+		let gates = gate_map(&[(USDC, USDC_GATE), (USDC_WH, USDC_GATE)], &[(USDC_GATE, 100_000_000)]);
+
+		apply_gate_poke_and_decide(
+			&LiquidationTaskConfig::default(),
+			&mut mm,
+			&gates,
+			USDC_GATE,
+			U256::from(99_950_000u64),
+			&[],
+		);
+
+		assert_eq!(price_of(&mm, "USDC"), U256::from(99_950_000u64));
+		assert_eq!(price_of(&mm, "USDC.wh"), U256::from(99_950_000u64));
+	}
+
+	fn dot_and_eth_update_on_gated_dot() -> MoneyMarket {
+		let mut mm = money_market_of(vec![
+			reserve_at(0, "DOT", DOT, 421_000_000),
+			reserve_at(1, "ETH", ETH, 310_000_000_000),
+		]);
+		apply_oracle_updates_and_decide(
+			&LiquidationTaskConfig::default(),
+			&mut mm,
+			&[
+				("dot".to_string(), U256::from(418_895_000u64)),
+				("eth".to_string(), U256::from(300_000_000_000u64)),
+			],
+			&[],
+			&HashMap::new(),
+			&gate_map(&[(DOT, DOT_GATE)], &[(DOT_GATE, 421_000_000)]),
+		);
+		mm
+	}
+
+	#[test]
+	fn apply_oracle_updates_should_skip_reserve_when_reserve_is_gated() {
+		let mm = dot_and_eth_update_on_gated_dot();
+
+		assert_eq!(price_of(&mm, "DOT"), U256::from(421_000_000u64));
+	}
+
+	#[test]
+	fn apply_oracle_updates_should_reprice_ungated_reserve_when_batch_also_carries_a_gated_one() {
+		let mm = dot_and_eth_update_on_gated_dot();
+
+		assert_eq!(price_of(&mm, "ETH"), U256::from(300_000_000_000u64));
+	}
+
+	#[test]
+	fn gate_oracles_from_priority_json_should_return_only_entries_with_placeholder_signer() {
+		let json = r#"[
+			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0xdee629af973ebf5bf261ace12ffd1900ac715f5e", "signer": "0x33a5e905fB83FcFB62B0Dd1595DfBc06792E054e"}}, "priority": 18446744073709551614},
+			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x27f1b2c4E97f0795CAc1F3b5a963432D0d7585a5", "signer": "0x0000000000000000000000000000000000000000"}}, "priority": 18446744073709551614},
+			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x48ae7803cd09c48434e3fc5629f15fb76f0b5ce5", "signer": "0xff0c624016c873d359dde711b42a2f475a5a07d3"}}, "priority": 18446744073709551614},
+			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x0Ab549550478217a0278Fc537910938Fd5dDBAEb", "signer": "0x0000000000000000000000000000000000000000"}}, "priority": 18446744073709551614}
+		]"#;
+
+		assert_eq!(gate_oracles_from_priority_json(json), vec![DOT_GATE, USDC_GATE]);
+	}
+
+	#[test]
+	fn priority_signer_should_be_placeholder_when_calldata_is_exactly_poke() {
+		let tx = legacy_call(DOT_GATE, poke_calldata(), MIN_POKE_GAS_LIMIT, 1);
+
+		assert_eq!(
+			priority_signer(&tx, H160::repeat_byte(0x42)),
+			contracts::GATE_POKE_SIGNER
+		);
+	}
+
+	#[test]
+	fn priority_signer_should_be_real_signer_when_poke_gas_limit_is_below_minimum() {
+		let tx = legacy_call(DOT_GATE, poke_calldata(), MIN_POKE_GAS_LIMIT - 1, 1);
+
+		assert_eq!(priority_signer(&tx, H160::repeat_byte(0x42)), H160::repeat_byte(0x42));
+	}
+
+	#[test]
+	fn priority_signer_should_be_real_signer_when_tx_is_a_dia_update() {
+		let mut input = Into::<u32>::into(Function::SetValue).to_be_bytes().to_vec();
+		input.extend(ethabi::encode(&[
+			Token::String("DOT/USD".to_string()),
+			Token::Uint(U256::from(418_895_000u64)),
+			Token::Uint(U256::from(1_765_324_800u64)),
+		]));
+		let tx = legacy_call(contracts::ORACLE_UPDATE_CALL[0], input, 1_000_000, 1);
+
+		assert_eq!(
+			priority_signer(&tx, contracts::ORACLE_SIGNER[0]),
+			contracts::ORACLE_SIGNER[0]
+		);
+	}
 }
 
 fn routable_decision(collateral_asset: AssetId, debt_asset: AssetId) -> LiquidationDecision {
