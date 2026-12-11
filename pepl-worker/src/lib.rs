@@ -20,6 +20,7 @@ use pepl_worker_support::types::AssetId;
 use pepl_worker_support::types::Balance;
 use pepl_worker_support::types::BlockNumber;
 use pepl_worker_support::types::Borrower;
+use pepl_worker_support::types::GateMap;
 use pepl_worker_support::types::MoneyMarket;
 use pepl_worker_support::types::Timestamp;
 use pepl_worker_support::Hydration;
@@ -181,7 +182,15 @@ pub mod contracts {
 		H160(hex!("dee629af973ebf5bf261ace12ffd1900ac715f5e")),
 		H160(hex!("48ae7803cd09c48434e3fc5629f15fb76f0b5ce5")),
 	];
+
+	// Signer of the tx-priority entries that lift a gated oracle's `poke()`. `poke()` is
+	// permissionless, so a poke is reported under this signer whoever sent it.
+	pub const GATE_POKE_SIGNER: EvmAddress = H160([0u8; 20]);
 }
+
+// Floor below which a poke is neither lifted nor acted on. Not a guarantee: the worker dry-runs
+// each poke with its own gas limit before liquidating behind it.
+pub const MIN_POKE_GAS_LIMIT: u64 = 60_000;
 
 mod events {
 	use super::*;
@@ -397,6 +406,7 @@ pub struct MmInstance {
 	pub zero_debt_reads: HashMap<EvmAddress, u32>,
 	/// Money market + borrowers from this instance's latest scan — the oracle fast-path cache.
 	pub cached_mm: Option<MoneyMarket>,
+	pub cached_gates: GateMap,
 	pub cached_borrowers: Vec<Borrower>,
 	/// Block the cache above was refreshed at. The fast path refuses to decide from a cache
 	/// older than `MAX_FAST_PATH_CACHE_AGE_BLOCKS` — a market whose per-block scan keeps failing
@@ -424,6 +434,7 @@ impl MmInstance {
 			borrowers: HashSet::new(),
 			zero_debt_reads: HashMap::new(),
 			cached_mm: None,
+			cached_gates: GateMap::default(),
 			cached_borrowers: Vec::new(),
 			cached_at: None,
 			denylisted: false,
@@ -650,6 +661,10 @@ pub struct LiquidationTaskConfig {
 	/// EVM address of the DIA oracle update call.
 	pub oracle_update_call: Vec<EvmAddress>,
 
+	/// Gated oracles whose pending `poke()` drives the fast path. Empty costs no extra runtime-API
+	/// call.
+	pub gate_oracles: Vec<EvmAddress>,
+
 	/// Target health factor.
 	pub target_hf: u128,
 
@@ -685,6 +700,7 @@ impl From<LiquidationWorkerCli> for LiquidationTaskConfig {
 			oracle_update_call: v
 				.oracle_update_call_address
 				.unwrap_or(contracts::ORACLE_UPDATE_CALL.to_vec()),
+			gate_oracles: Vec::new(),
 			target_hf: v.target_hf.unwrap_or(TARGET_HF),
 			omniwatch_url: v.omniwatch_url.unwrap_or(OMNIWATCH_URL.to_string()),
 			liquidations_per_block: v.liquidations_per_block.unwrap_or(LIQUIDATIONS_PER_BLOCK),
@@ -706,6 +722,7 @@ impl Default for LiquidationTaskConfig {
 			api_caller: contracts::RUNTIME_API_CALLER,
 			oracle_signer: contracts::ORACLE_SIGNER.to_vec(),
 			oracle_update_call: contracts::ORACLE_UPDATE_CALL.to_vec(),
+			gate_oracles: Vec::new(),
 			target_hf: TARGET_HF,
 			omniwatch_url: OMNIWATCH_URL.to_string(),
 			liquidations_per_block: LIQUIDATIONS_PER_BLOCK,
@@ -1456,6 +1473,99 @@ pub(crate) fn parse_oracle_price_updates(transaction: &Transaction) -> Vec<(Stri
 		.collect()
 }
 
+/// `call_address` of every tx-priority entry signed by `contracts::GATE_POKE_SIGNER`.
+pub fn gate_oracles_from_priority_json(json: &str) -> Vec<EvmAddress> {
+	#[derive(Deserialize)]
+	struct EvmEntry {
+		call_address: Option<EvmAddress>,
+		signer: EvmAddress,
+	}
+
+	let entries: Vec<serde_json::Value> = match serde_json::from_str(json) {
+		Ok(entries) => entries,
+		Err(e) => {
+			log::error!(target: LOG_TARGET, "gate_oracles_from_priority_json(): invalid tx-priority JSON, no gated oracle is watched, err: {e}");
+			return Vec::new();
+		}
+	};
+	entries
+		.iter()
+		.filter_map(|entry| serde_json::from_value::<EvmEntry>(entry.get("transaction_data")?.get("Evm")?.clone()).ok())
+		.filter(|evm| evm.signer == contracts::GATE_POKE_SIGNER)
+		.filter_map(|evm| evm.call_address)
+		.collect()
+}
+
+/// `(target, calldata, gas_limit)`, `None` for a contract creation or an EIP-7702 transaction.
+fn evm_call(transaction: &Transaction) -> Option<(EvmAddress, &[u8], U256)> {
+	let (action, input, gas_limit) = match transaction {
+		Transaction::Legacy(t) => (t.action, &t.input, t.gas_limit),
+		Transaction::EIP2930(t) => (t.action, &t.input, t.gas_limit),
+		Transaction::EIP1559(t) => (t.action, &t.input, t.gas_limit),
+		Transaction::EIP7702(_) => return None,
+	};
+	match action {
+		pallet_ethereum::TransactionAction::Call(target) => Some((target, input.as_slice(), gas_limit)),
+		pallet_ethereum::TransactionAction::Create => None,
+	}
+}
+
+fn is_poke_call(input: &[u8], gas_limit: U256) -> bool {
+	input == Into::<u32>::into(pepl_worker_support::Function::Poke).to_be_bytes()
+		&& gas_limit >= U256::from(MIN_POKE_GAS_LIMIT)
+}
+
+/// `(gate, gas_limit)` of a pending EVM transaction that is a `poke()` on one of `gates` with at
+/// least `MIN_POKE_GAS_LIMIT`. The signer is deliberately not checked: a poke moves the price
+/// whoever sends it.
+pub fn gate_poke_target(transaction: &Transaction, gates: &[EvmAddress]) -> Option<(EvmAddress, U256)> {
+	let (target, input, gas_limit) = evm_call(transaction)?;
+	(gates.contains(&target) && is_poke_call(input, gas_limit)).then_some((target, gas_limit))
+}
+
+/// Signer the tx-priority matcher sees for an EVM transaction. A `poke()` with enough gas is
+/// reported as `contracts::GATE_POKE_SIGNER`, so one `(gate, GATE_POKE_SIGNER)` entry lifts a
+/// poke from anyone; every other transaction keeps its real signer.
+pub fn priority_signer(transaction: &Transaction, signer: EvmAddress) -> EvmAddress {
+	match evm_call(transaction) {
+		Some((_, input, gas_limit)) if is_poke_call(input, gas_limit) => contracts::GATE_POKE_SIGNER,
+		_ => signer,
+	}
+}
+
+/// Apply the price a pending `poke()` on `gate` will store to every reserve that reads through it,
+/// then re-decide liquidations as `apply_oracle_updates_and_decide` does. A reserve is scaled by
+/// `price / old gate answer`, which for a reserve that reads the gate directly is `price` itself.
+pub fn apply_gate_poke_and_decide(
+	cfg: &LiquidationTaskConfig,
+	money_market: &mut MoneyMarket,
+	gates: &GateMap,
+	gate: EvmAddress,
+	price: U256,
+	borrowers: &[Borrower],
+) -> Vec<Vec<LiquidationDecision>> {
+	let Some(old_answer) = gates.answers.get(&gate).copied().filter(|answer| !answer.is_zero()) else {
+		return Vec::new();
+	};
+	let mut affected: Vec<(usize, U256, U256)> = Vec::new();
+	for (reserve, _) in gates.reserves.iter().filter(|(_, g)| **g == gate) {
+		let Some(r) = money_market.reserves.get_mut(reserve) else {
+			continue;
+		};
+		let new_price = scale_price(r.price, price, old_answer);
+		affected.push((r.idx, r.price, new_price));
+		r.price = new_price;
+	}
+	decide_for_repriced(cfg, money_market, &affected, borrowers)
+}
+
+fn scale_price(v: U256, num: U256, den: U256) -> U256 {
+	if den.is_zero() {
+		return v;
+	}
+	TryInto::<U256>::try_into(v.full_mul(num) / ethabi::ethereum_types::U512::from(den)).unwrap_or(v)
+}
+
 /// Apply pending DIA price updates to a *fresh* money market, then re-decide liquidations for the
 /// borrowers holding any repriced reserve — the same-block oracle fast-path. One ranked list of
 /// decisions per liquidatable borrower (see `decide_liquidation_options`).
@@ -1474,16 +1584,8 @@ pub fn apply_oracle_updates_and_decide(
 	updates: &[(String, U256)],
 	borrowers: &[Borrower],
 	base_prices: &HashMap<String, U256>,
+	gates: &GateMap,
 ) -> Vec<Vec<LiquidationDecision>> {
-	use ethabi::ethereum_types::U512;
-
-	let scale = |v: U256, num: U256, den: U256| -> U256 {
-		if den.is_zero() {
-			return v;
-		}
-		TryInto::<U256>::try_into(v.full_mul(num) / U512::from(den)).unwrap_or(v)
-	};
-
 	// Per repriced reserve: (idx, old_price, new_price). Both the reserve price AND each borrower's
 	// base-currency amounts must be scaled — the borrower stores collateral/debt already converted
 	// to base at fetch time, so changing the reserve price alone would NOT move the health factor.
@@ -1502,6 +1604,10 @@ pub fn apply_oracle_updates_and_decide(
 		// Collect (address, old_price, new_price) first to avoid a mutable borrow while iterating.
 		let mut repriced: Vec<(EvmAddress, U256, U256)> = Vec::new();
 		for r in money_market.reserves.values() {
+			// Its price only moves when the gate is poked.
+			if gates.reserves.contains_key(&r.address) {
+				continue;
+			}
 			let sym = r.symbol.to_ascii_lowercase();
 			if !sym.contains(base.as_str()) {
 				continue;
@@ -1511,7 +1617,7 @@ pub fn apply_oracle_updates_and_decide(
 			} else if let Some(old_base) = old_base_price {
 				// derived: new = current * new_base / old_base (LST/strategy exchange rate is
 				// unchanged by a USD-price move, so scaling the current derived price is correct).
-				repriced.push((r.address, r.price, scale(r.price, *new_price, old_base)));
+				repriced.push((r.address, r.price, scale_price(r.price, *new_price, old_base)));
 			}
 		}
 
@@ -1531,6 +1637,17 @@ pub fn apply_oracle_updates_and_decide(
 		}
 	}
 
+	decide_for_repriced(cfg, money_market, &affected, borrowers)
+}
+
+/// Re-decide liquidations for the borrowers holding a repriced reserve. `affected` is
+/// `(reserve idx, old price, new price)`; `money_market` already holds the new prices.
+fn decide_for_repriced(
+	cfg: &LiquidationTaskConfig,
+	money_market: &MoneyMarket,
+	affected: &[(usize, U256, U256)],
+	borrowers: &[Borrower],
+) -> Vec<Vec<LiquidationDecision>> {
 	if affected.is_empty() {
 		return Vec::new();
 	}
@@ -1547,10 +1664,10 @@ pub fn apply_oracle_updates_and_decide(
 		// Re-scale the borrower's base-currency collateral/debt for the repriced reserves so the
 		// simulated health factor reflects the pending price.
 		let mut b = borrower.clone();
-		for (idx, old, np) in &affected {
+		for (idx, old, np) in affected {
 			if let Some(Some(ur)) = b.reserves.get_mut(*idx) {
-				let new_coll = scale(ur.collateral, *np, *old);
-				let new_debt = scale(ur.debt, *np, *old);
+				let new_coll = scale_price(ur.collateral, *np, *old);
+				let new_debt = scale_price(ur.debt, *np, *old);
 				b.total_collateral = b
 					.total_collateral
 					.saturating_sub(ur.collateral)
@@ -1609,7 +1726,7 @@ where
 			.version(hash)
 			.map_or(0, |version| version.spec_version)
 	};
-	// Mempool monitor for pending DIA oracle-update txs — drives the same-block fast-path.
+	// Mempool monitor for pending DIA oracle-update and gate-poke txs — drives the same-block fast-path.
 	let mut tx_stream = task.transaction_pool.import_notification_stream();
 
 	// Multi-market instance registry. Instances arrive from three sources — on-chain
@@ -1699,6 +1816,7 @@ where
 	// (`Send`) data for the parallel scan.
 	struct ScanCtx {
 		mm: MoneyMarket,
+		gates: GateMap,
 		kind: InstanceKind,
 		atoken_map: HashMap<AssetId, AssetId>,
 		hydration: Hydration,
@@ -2003,8 +2121,10 @@ where
 					  }
 					  inst.atoken_map = map;
 				  }
+				  let gates = hydration.fetch_gate_map(&api, b.hash, &mm, &task.cfg.gate_oracles);
 				  ctxs.push(Some(ScanCtx {
 					  mm,
+					  gates,
 					  kind: inst.kind,
 					  atoken_map: inst.atoken_map.clone(),
 					  hydration,
@@ -2276,6 +2396,7 @@ where
 			  if let Some(ctx) = ctx.take() {
 				  instances[idx].cached_borrowers = std::mem::take(&mut fetched[idx]);
 				  instances[idx].cached_mm = Some(ctx.mm);
+				  instances[idx].cached_gates = ctx.gates;
 				  instances[idx].cached_at = Some(block_number);
 			  }
 		  }
@@ -2294,35 +2415,46 @@ where
 		  }
 		  },
 
-		  // Same-block oracle fast-path: a pending DIA price-update tx in the mempool lets us react
-		  // to a price move in the same block it lands, ahead of the next per-block scan. The
+		  // Same-block oracle fast-path: a pending DIA price-update tx or gate poke in the mempool lets
+		  // us react to a price move in the same block it lands, ahead of the next per-block scan. The
 		  // tx-priority ladder (oracle update > liquidation > user txs) orders the liquidation right
 		  // after the oracle update on-chain.
 		  Some(tx_hash) = tx_stream.next() => {
 		  let Some(pool_tx) = task.transaction_pool.ready_transaction(&tx_hash) else { continue };
 		  let encoded = pool_tx.data().encode();
 		  let Ok(xt) = hydradx_runtime::HydraUncheckedExtrinsic::decode(&mut &encoded[..]) else { continue };
-		  let Some(oracle_tx) = is_oracle_update_tx(
+		  let info = client.info();
+		  let best = info.best_hash;
+		  let best_number: BlockNumber = info.best_number.saturated_into();
+		  // A pending tx is either a DIA update (`updates`) or a gate poke (`poke`: gate, new price).
+		  let (updates, poke) = if let Some(oracle_tx) = is_oracle_update_tx(
 			  &xt.0,
 			  task.cfg.oracle_signer.clone(),
 			  task.cfg.oracle_update_call.clone(),
 			  task.cfg.log_prefix.as_str(),
-		  ) else { continue };
-
-		  let updates = parse_oracle_price_updates(&oracle_tx);
-		  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path saw a DIA update tx, parsed {} price update(s): {:?}", task.cfg.log_prefix, updates.len(), updates);
-		  if updates.is_empty() {
-			  continue;
-		  }
+		  ) {
+			  let updates = parse_oracle_price_updates(&oracle_tx);
+			  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path saw a DIA update tx, parsed {} price update(s): {:?}", task.cfg.log_prefix, updates.len(), updates);
+			  if updates.is_empty() {
+				  continue;
+			  }
+			  (updates, None)
+		  } else {
+			  let RuntimeCall::Ethereum(pallet_ethereum::Call::transact { transaction }) = &xt.0.function else { continue };
+			  let Some((gate, gas_limit)) = gate_poke_target(transaction, &task.cfg.gate_oracles) else { continue };
+			  let runtime_api = client.runtime_api();
+			  let api = pepl_worker_support::types::ApiProvider::<&CL::Api>(runtime_api.deref());
+			  let dry_run = pepl_worker_support::fetch_poke_price(&api, best, task.cfg.api_caller, gate, gas_limit);
+			  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path saw a poke on gate {gate:?} with gas limit {gas_limit}, dry run: {dry_run:?}", task.cfg.log_prefix);
+			  let Ok(Some(price)) = dry_run else { continue };
+			  (Vec::new(), Some((gate, price)))
+		  };
 
 		  // Reuse each instance's cached money market + borrowers from its last per-block scan —
-		  // NO runtime API call here, so we decide + submit in well under a millisecond and beat
+		  // no runtime API call beyond a poke's `poke()` dry run, so we decide + submit fast enough to beat
 		  // the block that includes the oracle tx. One DIA update can move several markets, so
 		  // every cached instance is repriced; instances not yet scanned are skipped. GigaHdx
 		  // decisions are re-mapped to the aToken collateral (fail-closed).
-		  let info = client.info();
-		  let best = info.best_hash;
-		  let best_number: BlockNumber = info.best_number.saturated_into();
 		  let valid_until = liquidation_valid_until(spec_version_at(best), best_number);
 		  // A market whose per-block scan keeps failing keeps serving its last good snapshot.
 		  // Deciding from it submits liquidations sized against long-repaid debt on every oracle
@@ -2349,7 +2481,11 @@ where
 				  continue;
 			  }
 			  let mut mm = mm_cache.clone();
-			  for options in apply_oracle_updates_and_decide(&task.cfg, &mut mm, &updates, &inst.cached_borrowers, &base_prices) {
+			  let decided = match poke {
+				  Some((gate, price)) => apply_gate_poke_and_decide(&task.cfg, &mut mm, &inst.cached_gates, gate, price, &inst.cached_borrowers),
+				  None => apply_oracle_updates_and_decide(&task.cfg, &mut mm, &updates, &inst.cached_borrowers, &base_prices, &inst.cached_gates),
+			  };
+			  for options in decided {
 				  let mapped: Vec<LiquidationDecision> = options
 					  .iter()
 					  .filter_map(|d| map_decision_collateral(d, inst.kind, &inst.atoken_map, inst.log_prefix.as_str()))
@@ -2410,7 +2546,7 @@ where
 			  );
 			  let _ = task.submit_liquidation(best, *market_pool, decision).await;
 		  }
-		  log::info!(target: LOG_TARGET, "{:?} run(): oracle fast-path decided {} liquidations across {} market(s) from a pending DIA update (cached mm), submitted up to {}", task.cfg.log_prefix, decisions.len(), instances.len(), cap);
+		  log::info!(target: LOG_TARGET, "{:?} run(): oracle fast-path decided {} liquidations across {} market(s) from a pending price update (cached mm), submitted up to {}", task.cfg.log_prefix, decisions.len(), instances.len(), cap);
 		  },
 
 		  else => break,

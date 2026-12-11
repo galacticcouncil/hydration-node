@@ -13,7 +13,7 @@ use sp_runtime::traits::Block;
 use sp_runtime::traits::Zero;
 use sp_runtime::DispatchError;
 use sp_runtime::SaturatedConversion;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use math::*;
@@ -59,6 +59,38 @@ pub enum Function {
 	Symbol = "symbol()",
 	GetUserReservesData = "getUserReservesData(address,address)",
 	AddressesProvider = "ADDRESSES_PROVIDER()",
+	Poke = "poke()",
+	GetSourceOfAsset = "getSourceOfAsset(address)",
+	XToUsdOracle = "XToUsdOracle()",
+	LatestAnswer = "latestAnswer()",
+}
+
+/// The `int256` price `poke()` returns, `None` unless it is positive.
+pub fn decode_poke_price(data: &[u8]) -> Option<U256> {
+	let price = ethabi::decode(&[ethabi::ParamType::Int(256)], data)
+		.ok()?
+		.pop()?
+		.into_int()?;
+	(!price.is_zero() && !price.bit(255)).then_some(price)
+}
+
+/// Dry-runs `poke()` on `gate` at `block` with a pending poke's own `gas_limit` and returns the
+/// price it stores. The EVM call is charged the same intrinsic gas as the real transaction.
+pub fn fetch_poke_price<B: Block, RA: RuntimeApiProvider<B>>(
+	api: &RA,
+	block: B::Hash,
+	caller: EvmAddress,
+	gate: EvmAddress,
+	gas_limit: U256,
+) -> Result<Option<U256>, Error> {
+	let data = Into::<u32>::into(Function::Poke).to_be_bytes().to_vec();
+	let res = api.call(block, caller, gate, data, gas_limit)?;
+
+	if res.exit_reason != Succeed(Returned) {
+		return Err(RuntimeApiErr::EvmExitReason(res.exit_reason).into());
+	}
+
+	Ok(decode_poke_price(&res.value))
 }
 
 /// Resolves a pool's `PoolAddressesProvider` (Aave v3 pools expose it as a public
@@ -278,6 +310,61 @@ impl Hydration {
 			reserves,
 			poisoned,
 		})
+	}
+
+	/// Gate each reserve's price reads through: its `AaveOracle` source, or for a derived reserve the
+	/// source's `XToUsdOracle()`, when that is one of `gates`. A lookup that reverts means not gated.
+	pub fn fetch_gate_map<B: Block, RA: RuntimeApiProvider<B>>(
+		&self,
+		api: &RA,
+		block: B::Hash,
+		mm: &MoneyMarket,
+		gates: &[EvmAddress],
+	) -> GateMap {
+		let mut map = GateMap::default();
+		if gates.is_empty() {
+			return map;
+		}
+		let timer = Instant::now();
+		let fetch_address = |to: EvmAddress, function: Function, arg: Option<EvmAddress>| {
+			self.fetch_token_uint(api, block, to, function, arg)
+				.map(|word| EvmAddress::from(H256(word.to_big_endian())))
+		};
+
+		for reserve in mm.reserves.keys() {
+			let source = match fetch_address(mm.oracle, Function::GetSourceOfAsset, Some(*reserve)) {
+				Ok(source) => source,
+				Err(e) => {
+					log::error!(target: LOG_TARGET, "{:?}: fetch_gate_map(): failed to fetch price source, treating reserve as not gated, reserve: {:?}, err: {:?}", self.log_prefix, reserve, e);
+					continue;
+				}
+			};
+			let gate = if gates.contains(&source) {
+				Some(source)
+			} else {
+				fetch_address(source, Function::XToUsdOracle, None)
+					.ok()
+					.filter(|x_to_usd| gates.contains(x_to_usd))
+			};
+			if let Some(gate) = gate {
+				map.reserves.insert(*reserve, gate);
+			}
+		}
+
+		let gated: HashSet<EvmAddress> = map.reserves.values().copied().collect();
+		for gate in gated {
+			match self.fetch_token_uint(api, block, gate, Function::LatestAnswer, None) {
+				Ok(answer) => {
+					map.answers.insert(gate, answer);
+				}
+				Err(e) => {
+					log::error!(target: LOG_TARGET, "{:?}: fetch_gate_map(): failed to fetch gate's latest answer, its pokes are ignored, gate: {:?}, err: {:?}", self.log_prefix, gate, e);
+				}
+			}
+		}
+
+		log::debug!(target: LOG_TARGET, "{:?}: fetch_gate_map(): {} gated reserve(s) on {} gate(s), duration: {:?}", self.log_prefix, map.reserves.len(), map.answers.len(), timer.elapsed().as_nanos());
+		map
 	}
 
 	/// Function loads borrower's data from the money market contracts.
