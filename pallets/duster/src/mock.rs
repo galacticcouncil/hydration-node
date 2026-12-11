@@ -220,6 +220,7 @@ impl pallet_currencies::Config for Test {
 	type GetNativeCurrencyId = NativeCurrencyId;
 	type RegistryInspect = MockBoundErc20<Test>;
 	type EgressHandler = pallet_currencies::MockEgressHandler<Test>;
+	type BoundErc20TransferMaxWeight = ();
 	type WeightInfo = ();
 }
 
