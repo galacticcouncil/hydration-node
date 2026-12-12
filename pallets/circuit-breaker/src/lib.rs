@@ -805,6 +805,21 @@ impl<T: Config> Pallet<T> {
 		Ok(())
 	}
 
+	/// Add egress that has already happened to the accumulator, bypassing the limit and lockdown checks.
+	/// Used where refusing would only under-count, e.g. settling an XCM message whose funds already moved.
+	pub fn record_egress(amount: T::Balance) {
+		let Some(GlobalWithdrawLimitParameters { window, .. }) = Self::global_withdraw_limit_config() else {
+			return;
+		};
+		if window < 1 {
+			return;
+		}
+
+		Self::try_to_decay_withdraw_limit_accumulator();
+		let (current, _) = Self::withdraw_limit_accumulator();
+		WithdrawLimitAccumulator::<T>::put((current.saturating_add(amount), Self::timestamp_now()));
+	}
+
 	/// Conservative pre-check used by XCM before a local withdraw happens.
 	/// `buffered_egress` is the amount already buffered as withdrawn within the current XCM message.
 	/// This intentionally ignores buffered deposits/refunds so that the first over-limit message

@@ -1498,8 +1498,18 @@ impl_runtime_apis! {
 										Err(BenchmarkError::Skip)
 				}
 
+				// Must pass `SafeCallFilter`; the dispatch itself may fail without failing the instruction.
+				#[allow(deprecated)]
 				fn transact_origin_and_runtime_call() -> Result<(Location, RuntimeCall), BenchmarkError> {
-					Ok((PolkadotLocation::get(), frame_system::Call::remark_with_event { remark: vec![] }.into()))
+					Ok((
+						PolkadotLocation::get(),
+						pallet_ema_oracle::Call::update_bifrost_oracle {
+							asset_a: Box::new(PolkadotLocation::get().into_versioned()),
+							asset_b: Box::new(PolkadotLocation::get().into_versioned()),
+							price: (1, 1),
+						}
+						.into(),
+					))
 				}
 
 				fn subscribe_origin() -> Result<Location, BenchmarkError> {

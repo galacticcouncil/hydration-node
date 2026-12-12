@@ -97,6 +97,22 @@ impl WithdrawCircuitBreaker {
 			buffered_withdraw,
 		)
 	}
+
+	/// Inside an XCM message, gate `amount_ref_currency` against `current + buffered` and buffer it.
+	/// Returns `false` when no message is being processed.
+	fn try_buffer_xcm_egress(amount_ref_currency: Balance) -> Result<bool, DispatchError> {
+		let Some(mut buffer) = pallet_circuit_breaker::XcmEgressBuffer::<Runtime>::get() else {
+			return Ok(false);
+		};
+
+		// Settlement runs after the message, when the funds have already left; the window must be
+		// enforced here, before they move.
+		pallet_circuit_breaker::Pallet::<Runtime>::ensure_xcm_withdraw_can_proceed(amount_ref_currency, buffer.0)?;
+
+		buffer.0 = buffer.0.saturating_add(amount_ref_currency);
+		pallet_circuit_breaker::XcmEgressBuffer::<Runtime>::put(buffer);
+		Ok(true)
+	}
 }
 
 pub struct OnWithdrawHook;
@@ -112,10 +128,7 @@ impl orml_traits::Handler<(AssetId, Balance)> for OnWithdrawHook {
 
 		let amount_ref_currency = WithdrawCircuitBreaker::convert_to_hdx(*asset_id, *amount)?;
 
-		if let Some(mut buffer) = pallet_circuit_breaker::XcmEgressBuffer::<Runtime>::get() {
-			buffer.0 = buffer.0.saturating_add(amount_ref_currency);
-			pallet_circuit_breaker::XcmEgressBuffer::<Runtime>::put(buffer);
-
+		if WithdrawCircuitBreaker::try_buffer_xcm_egress(amount_ref_currency)? {
 			return Ok(());
 		}
 
@@ -138,7 +151,9 @@ impl orml_traits::currency::OnTransfer<AccountId, AssetId, Balance> for OnTransf
 		if WithdrawCircuitBreaker::should_account_withdraw_operation(asset_id, EgressOperationKind::Transfer, Some(to))
 		{
 			let amount_ref_currency = try_convert()?;
-			pallet_circuit_breaker::Pallet::<Runtime>::note_egress(amount_ref_currency)?;
+			if !WithdrawCircuitBreaker::try_buffer_xcm_egress(amount_ref_currency)? {
+				pallet_circuit_breaker::Pallet::<Runtime>::note_egress(amount_ref_currency)?;
+			}
 		}
 
 		// Ingress: transfer FROM an egress account, only for Local assets
