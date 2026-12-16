@@ -36,6 +36,7 @@ mod assets;
 pub mod check_nonzero_sender;
 pub mod circuit_breaker;
 pub mod evm;
+pub use evm::precompiles::pricing as evm_precompiles;
 pub mod gigahdx;
 pub mod governance;
 mod helpers;
@@ -134,7 +135,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: Cow::Borrowed("hydradx"),
 	impl_name: Cow::Borrowed("hydradx"),
 	authoring_version: 1,
-	spec_version: 464,
+	spec_version: 465,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
 	transaction_version: 1,
@@ -396,6 +397,7 @@ mod benches {
 		[pallet_intent, benchmarking::intent::Benchmark]
 		[pallet_lazy_executor, benchmarking::lazy_executor::Benchmark]
 		[pallet_ice, benchmarking::ice::Benchmark]
+		[evm_precompiles, benchmarking::precompiles::Benchmark]
 	);
 }
 
@@ -1496,8 +1498,18 @@ impl_runtime_apis! {
 										Err(BenchmarkError::Skip)
 				}
 
+				// Must pass `SafeCallFilter`; the dispatch itself may fail without failing the instruction.
+				#[allow(deprecated)]
 				fn transact_origin_and_runtime_call() -> Result<(Location, RuntimeCall), BenchmarkError> {
-					Ok((PolkadotLocation::get(), frame_system::Call::remark_with_event { remark: vec![] }.into()))
+					Ok((
+						PolkadotLocation::get(),
+						pallet_ema_oracle::Call::update_bifrost_oracle {
+							asset_a: Box::new(PolkadotLocation::get().into_versioned()),
+							asset_b: Box::new(PolkadotLocation::get().into_versioned()),
+							price: (1, 1),
+						}
+						.into(),
+					))
 				}
 
 				fn subscribe_origin() -> Result<Location, BenchmarkError> {

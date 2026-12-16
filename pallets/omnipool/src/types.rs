@@ -4,6 +4,7 @@ use super::*;
 use codec::MaxEncodedLen;
 use frame_support::pallet_prelude::*;
 use hydra_dx_math::omnipool::types::{AssetReserveState as MathReserveState, AssetStateChange, BalanceUpdate};
+use hydra_dx_math::omnipool::FULL_SLIP_FEE_LEVEL;
 use sp_runtime::{FixedPointNumber, FixedU128, Saturating};
 
 /// Balance type used in Omnipool
@@ -121,6 +122,24 @@ where
 pub struct SlipFeeConfig {
 	/// Maximum slip fee rate per side (capped at 50% by the set_slip_fee extrinsic)
 	pub max_slip_fee: Permill,
+}
+
+/// Slip fee levels of an asset, in percent of the full fee: 100 = full, 0 = off, above 100 = raised.
+/// `level_in` applies when the asset is sold into the pool, `level_out` when it is bought.
+/// `level_in` must stay the first field: node binaries that decode a single `u8` read it for both directions.
+#[derive(Clone, Copy, Debug, Encode, Decode, DecodeWithMemTracking, MaxEncodedLen, TypeInfo, PartialEq, Eq)]
+pub struct SlipFeeLevels {
+	pub level_in: u8,
+	pub level_out: u8,
+}
+
+impl Default for SlipFeeLevels {
+	fn default() -> Self {
+		Self {
+			level_in: FULL_SLIP_FEE_LEVEL,
+			level_out: FULL_SLIP_FEE_LEVEL,
+		}
+	}
 }
 
 impl<Balance, AssetId> Position<Balance, AssetId>

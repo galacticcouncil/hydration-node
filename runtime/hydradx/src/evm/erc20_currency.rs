@@ -22,6 +22,7 @@ use sp_std::vec::Vec;
 
 /// Execution gas limit.
 pub(crate) const GAS_LIMIT: u64 = 400_000;
+pub(crate) const VIEW_GAS_LIMIT: u64 = 100_000;
 
 #[module_evm_utility_macro::generate_function_selector]
 #[derive(RuntimeDebug, Eq, PartialEq, TryFromPrimitive, IntoPrimitive)]
@@ -61,7 +62,7 @@ where
 	fn name(context: CallContext) -> Option<Vec<u8>> {
 		let data = Into::<u32>::into(Function::Name).to_be_bytes().to_vec();
 
-		let call_result = Executor::<T>::view(context, data, 100_000);
+		let call_result = Executor::<T>::view(context, data, VIEW_GAS_LIMIT);
 		match call_result.exit_reason {
 			Succeed(Returned) => decode_string(call_result.value.as_slice().to_vec()),
 			_ => None,
@@ -71,7 +72,7 @@ where
 	fn symbol(context: CallContext) -> Option<Vec<u8>> {
 		let data = Into::<u32>::into(Function::Symbol).to_be_bytes().to_vec();
 
-		let call_result = Executor::<T>::view(context, data, 100_000);
+		let call_result = Executor::<T>::view(context, data, VIEW_GAS_LIMIT);
 		match call_result.exit_reason {
 			Succeed(Returned) => decode_string(call_result.value.as_slice().to_vec()),
 			_ => None,
@@ -81,7 +82,7 @@ where
 	fn decimals(context: CallContext) -> Option<u8> {
 		let data = Into::<u32>::into(Function::Decimals).to_be_bytes().to_vec();
 
-		let call_result = Executor::<T>::view(context, data, 100_000);
+		let call_result = Executor::<T>::view(context, data, VIEW_GAS_LIMIT);
 		match call_result.exit_reason {
 			Succeed(Returned) => decode_integer(call_result.value)?.checked_into(),
 			_ => None,
@@ -91,7 +92,7 @@ where
 	fn total_supply(context: CallContext) -> Balance {
 		let data = Into::<u32>::into(Function::TotalSupply).to_be_bytes().to_vec();
 
-		let call_result = Executor::<T>::view(context, data, 100_000);
+		let call_result = Executor::<T>::view(context, data, VIEW_GAS_LIMIT);
 		match call_result.exit_reason {
 			Succeed(Returned) => decode_integer(call_result.value).unwrap_or_default().saturated_into(),
 			_ => Default::default(),
@@ -103,7 +104,7 @@ where
 		// address
 		data.extend_from_slice(H256::from(address).as_bytes());
 
-		let call_result = Executor::<T>::view(context, data, 100_000);
+		let call_result = Executor::<T>::view(context, data, VIEW_GAS_LIMIT);
 		match call_result.exit_reason {
 			Succeed(Returned) => decode_integer(call_result.value).unwrap_or_default().saturated_into(),
 			_ => Default::default(),
@@ -117,7 +118,7 @@ where
 		// spender
 		data.extend_from_slice(H256::from(spender).as_bytes());
 
-		let call_result = Executor::<T>::view(context, data, 100_000);
+		let call_result = Executor::<T>::view(context, data, VIEW_GAS_LIMIT);
 		match call_result.exit_reason {
 			Succeed(Returned) => decode_integer(call_result.value).unwrap_or_default().saturated_into(),
 			_ => Default::default(),

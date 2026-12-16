@@ -90,8 +90,8 @@ use frame_support::PalletId;
 use frame_support::{ensure, transactional};
 use frame_system::{ensure_signed, pallet_prelude::OriginFor};
 use hydra_dx_math::ema::EmaPrice;
+use hydra_dx_math::omnipool::apply_slip_fee_level;
 use hydra_dx_math::omnipool::types::{AssetStateChange, BalanceUpdate, HubTradeSlipFees, SignedBalance, TradeSlipFees};
-use hydra_dx_math::omnipool::{apply_slip_fee_level, FULL_SLIP_FEE_LEVEL};
 use hydradx_traits::fee::GetDynamicFee;
 use hydradx_traits::registry::Inspect as RegistryInspect;
 use orml_traits::MultiCurrency;
@@ -114,7 +114,7 @@ pub mod types;
 pub mod weights;
 
 use crate::traits::{AssetInfo, OmnipoolHooks};
-use crate::types::{AssetReserveState, AssetState, Balance, Position, SlipFeeConfig, Tradability};
+use crate::types::{AssetReserveState, AssetState, Balance, Position, SlipFeeConfig, SlipFeeLevels, Tradability};
 pub use pallet::*;
 pub use weights::WeightInfo;
 
@@ -283,15 +283,9 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type SlipFeeDelta<T: Config> = StorageMap<_, Blake2_128Concat, T::AssetId, SignedBalance, ValueQuery>;
 
-	#[pallet::type_value]
-	pub fn DefaultSlipFeeLevel() -> u8 {
-		FULL_SLIP_FEE_LEVEL
-	}
-
-	/// Slip fee charged on an asset, in percent of the full fee: 100 = full, 0 = off, above 100 = raised.
-	/// Only non-default levels are stored. `u8::default()` is 0, hence the explicit default.
+	/// Slip fee levels per asset. Only non-default levels are stored.
 	#[pallet::storage]
-	pub type SlipFeeLevel<T: Config> = StorageMap<_, Blake2_128Concat, T::AssetId, u8, ValueQuery, DefaultSlipFeeLevel>;
+	pub type SlipFeeLevel<T: Config> = StorageMap<_, Blake2_128Concat, T::AssetId, SlipFeeLevels, ValueQuery>;
 
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(crate) fn deposit_event)]
@@ -399,7 +393,11 @@ pub mod pallet {
 		SlipFeeSet { slip_fee: Option<SlipFeeConfig> },
 
 		/// Slip fee level of an asset was updated.
-		AssetSlipFeeLevelSet { asset_id: T::AssetId, level: u8 },
+		AssetSlipFeeLevelSet {
+			asset_id: T::AssetId,
+			level_in: u8,
+			level_out: u8,
+		},
 	}
 
 	#[pallet::error]
@@ -1639,35 +1637,47 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Set the slip fee level of a single asset.
+		/// Set the slip fee levels of a single asset, one for each trade direction.
 		///
-		/// The level is the slip fee charged on the asset, in percent of the full fee: `100` is the
-		/// full fee, `0` switches it off, values above `100` raise it, still capped by the global
-		/// `max_slip_fee`. A level above `100` also limits the asset's net hub asset outflow per block
-		/// to `100 / level` of its hub reserve: trades reaching it fail. It has no effect while the
-		/// global slip fee is disabled.
+		/// A level is the slip fee charged on the asset, in percent of the full fee: `100` is the full
+		/// fee, `0` switches it off, values above `100` raise it, still capped by the global
+		/// `max_slip_fee`. The in level applies when the asset is sold into the pool, the out level when
+		/// it is bought from it. A level above `100` also limits the asset's net hub asset outflow per
+		/// block to `100 / level` of its hub reserve for trades in that direction: trades reaching it
+		/// fail. Levels have no effect while the global slip fee is disabled.
 		///
 		/// Parameters:
 		/// - `origin`: Must be `T::UpdateTradabilityOrigin`
 		/// - `asset_id`: Omnipool asset to update
-		/// - `level`: New level, in percent of the full fee
+		/// - `level_in`: Level applied when the asset is `asset_in` of a trade, in percent of the full fee
+		/// - `level_out`: Level applied when the asset is `asset_out` of a trade, in percent of the full fee
 		///
 		/// Emits `AssetSlipFeeLevelSet` event when successful.
 		///
 		#[pallet::call_index(18)]
 		#[pallet::weight(<T as Config>::WeightInfo::set_asset_slip_fee_level())]
-		pub fn set_asset_slip_fee_level(origin: OriginFor<T>, asset_id: T::AssetId, level: u8) -> DispatchResult {
+		pub fn set_asset_slip_fee_level(
+			origin: OriginFor<T>,
+			asset_id: T::AssetId,
+			level_in: u8,
+			level_out: u8,
+		) -> DispatchResult {
 			T::UpdateTradabilityOrigin::ensure_origin(origin)?;
 
 			ensure!(Assets::<T>::contains_key(asset_id), Error::<T>::AssetNotFound);
 
-			if level == FULL_SLIP_FEE_LEVEL {
+			let levels = SlipFeeLevels { level_in, level_out };
+			if levels == SlipFeeLevels::default() {
 				SlipFeeLevel::<T>::remove(asset_id);
 			} else {
-				SlipFeeLevel::<T>::insert(asset_id, level);
+				SlipFeeLevel::<T>::insert(asset_id, levels);
 			}
 
-			Self::deposit_event(Event::AssetSlipFeeLevelSet { asset_id, level });
+			Self::deposit_event(Event::AssetSlipFeeLevelSet {
+				asset_id,
+				level_in,
+				level_out,
+			});
 			Ok(())
 		}
 	}
@@ -1770,15 +1780,15 @@ impl<T: Config> Pallet<T> {
 		asset_out_hub_reserve: Balance,
 	) -> Option<TradeSlipFees> {
 		let config = SlipFee::<T>::get()?;
-		let (asset_in_hub_reserve, asset_in_max_slip_fee) = Self::slip_fee_side(
-			asset_in,
+		let (asset_in_hub_reserve, asset_in_max_slip_fee) = apply_slip_fee_level(
 			Self::snapshot_q0(asset_in, asset_in_hub_reserve),
 			config.max_slip_fee,
+			SlipFeeLevel::<T>::get(asset_in).level_in,
 		);
-		let (asset_out_hub_reserve, asset_out_max_slip_fee) = Self::slip_fee_side(
-			asset_out,
+		let (asset_out_hub_reserve, asset_out_max_slip_fee) = apply_slip_fee_level(
 			Self::snapshot_q0(asset_out, asset_out_hub_reserve),
 			config.max_slip_fee,
+			SlipFeeLevel::<T>::get(asset_out).level_out,
 		);
 
 		Some(TradeSlipFees {
@@ -1795,10 +1805,10 @@ impl<T: Config> Pallet<T> {
 	/// Returns None if slip fees are disabled.
 	fn load_hub_trade_slip_fees(asset_out: T::AssetId, asset_out_hub_reserve: Balance) -> Option<HubTradeSlipFees> {
 		let config = SlipFee::<T>::get()?;
-		let (asset_hub_reserve, max_slip_fee) = Self::slip_fee_side(
-			asset_out,
+		let (asset_hub_reserve, max_slip_fee) = apply_slip_fee_level(
 			Self::snapshot_q0(asset_out, asset_out_hub_reserve),
 			config.max_slip_fee,
+			SlipFeeLevel::<T>::get(asset_out).level_out,
 		);
 
 		Some(HubTradeSlipFees {
@@ -1806,11 +1816,6 @@ impl<T: Config> Pallet<T> {
 			asset_delta: SlipFeeDelta::<T>::get(asset_out),
 			max_slip_fee,
 		})
-	}
-
-	/// Applies the asset's slip fee level to the raw Q₀ and the global cap.
-	fn slip_fee_side(asset_id: T::AssetId, q0: Balance, max_slip_fee: Permill) -> (Balance, Permill) {
-		apply_slip_fee_level(q0, max_slip_fee, SlipFeeLevel::<T>::get(asset_id))
 	}
 
 	/// Lazily snapshot Q₀ for an asset. Returns the snapshotted value.
@@ -1846,15 +1851,15 @@ impl<T: Config> Pallet<T> {
 		asset_out_hub_reserve: Balance,
 	) -> Option<TradeSlipFees> {
 		let config = SlipFee::<T>::get()?;
-		let (asset_in_hub_reserve, asset_in_max_slip_fee) = Self::slip_fee_side(
-			asset_in,
+		let (asset_in_hub_reserve, asset_in_max_slip_fee) = apply_slip_fee_level(
 			SlipFeeHubReserveAtBlockStart::<T>::get(asset_in).unwrap_or(asset_in_hub_reserve),
 			config.max_slip_fee,
+			SlipFeeLevel::<T>::get(asset_in).level_in,
 		);
-		let (asset_out_hub_reserve, asset_out_max_slip_fee) = Self::slip_fee_side(
-			asset_out,
+		let (asset_out_hub_reserve, asset_out_max_slip_fee) = apply_slip_fee_level(
 			SlipFeeHubReserveAtBlockStart::<T>::get(asset_out).unwrap_or(asset_out_hub_reserve),
 			config.max_slip_fee,
+			SlipFeeLevel::<T>::get(asset_out).level_out,
 		);
 
 		Some(TradeSlipFees {
@@ -1870,10 +1875,10 @@ impl<T: Config> Pallet<T> {
 	/// Read-only version of load_hub_trade_slip_fees for router quotes.
 	fn peek_hub_trade_slip_fees(asset_out: T::AssetId, asset_out_hub_reserve: Balance) -> Option<HubTradeSlipFees> {
 		let config = SlipFee::<T>::get()?;
-		let (asset_hub_reserve, max_slip_fee) = Self::slip_fee_side(
-			asset_out,
+		let (asset_hub_reserve, max_slip_fee) = apply_slip_fee_level(
 			SlipFeeHubReserveAtBlockStart::<T>::get(asset_out).unwrap_or(asset_out_hub_reserve),
 			config.max_slip_fee,
+			SlipFeeLevel::<T>::get(asset_out).level_out,
 		);
 
 		Some(HubTradeSlipFees {

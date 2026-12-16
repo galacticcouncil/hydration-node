@@ -14,6 +14,7 @@ mod oracle_routes;
 mod passthrough;
 mod recorder;
 mod slip_fee_level;
+mod slip_fee_level_figures;
 mod solver;
 mod split;
 mod stableswap_tradability;

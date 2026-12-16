@@ -146,6 +146,7 @@ impl pallet_currencies::Config for Test {
 	type GetNativeCurrencyId = NativeCurrencyId;
 	type RegistryInspect = MockBoundErc20<Test>;
 	type EgressHandler = pallet_currencies::MockEgressHandler<Test>;
+	type BoundErc20TransferMaxWeight = ();
 	type WeightInfo = ();
 }
 
@@ -404,14 +405,14 @@ macro_rules! impl_fake_executor {
 					asset_out,
 					amount_out,
 				)
-				.map_err(|e| ExecutorError::Error(e))?;
+				.map_err(|e| ExecutorError::Error(e.error))?;
 				Currencies::transfer(
 					RuntimeOrigin::signed(who),
 					ASSET_PAIR_ACCOUNT,
 					asset_in,
 					amount_in,
 				)
-				.map_err(|e| ExecutorError::Error(e))?;
+				.map_err(|e| ExecutorError::Error(e.error))?;
 
 				Ok(())
 			}
@@ -442,14 +443,14 @@ macro_rules! impl_fake_executor {
 					asset_out,
 					amount_out,
 				)
-				.map_err(|e| ExecutorError::Error(e))?;
+				.map_err(|e| ExecutorError::Error(e.error))?;
 				Currencies::transfer(
 					RuntimeOrigin::signed(who),
 					ASSET_PAIR_ACCOUNT,
 					asset_in,
 					amount_in,
 				)
-				.map_err(|e| ExecutorError::Error(e))?;
+				.map_err(|e| ExecutorError::Error(e.error))?;
 
 				Ok(())
 			}

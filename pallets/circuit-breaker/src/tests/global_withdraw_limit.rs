@@ -179,3 +179,84 @@ fn note_deposit_noop_during_lockdown() {
 		assert_eq!(CircuitBreaker::withdraw_limit_accumulator(), (500, 250));
 	});
 }
+
+fn set_limit(limit: Balance) {
+	assert_ok!(CircuitBreaker::set_global_withdraw_limit_params(
+		RuntimeOrigin::root(),
+		GlobalWithdrawLimitParameters { limit, window: DAY }
+	));
+}
+
+#[test]
+fn record_egress_should_exceed_limit_when_note_egress_would_refuse() {
+	ExtBuilder::default().build().execute_with(|| {
+		set_limit(1_000);
+		pallet_timestamp::Pallet::<Test>::set_timestamp(100);
+		assert_ok!(CircuitBreaker::note_egress(900));
+
+		assert_eq!(
+			CircuitBreaker::note_egress(500),
+			Err(Error::<Test>::GlobalWithdrawLimitExceeded.into())
+		);
+		CircuitBreaker::record_egress(500);
+
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator(), (1_400, 100));
+		assert!(CircuitBreaker::withdraw_lockdown_until().is_none());
+	});
+}
+
+#[test]
+fn record_egress_should_increment_accumulator_when_lockdown_active() {
+	ExtBuilder::default().build().execute_with(|| {
+		set_limit(1_000);
+		pallet_timestamp::Pallet::<Test>::set_timestamp(100);
+		WithdrawLimitAccumulator::<Test>::put((200, 100));
+		assert_ok!(CircuitBreaker::set_global_withdraw_lockdown(
+			RuntimeOrigin::root(),
+			10_000
+		));
+
+		CircuitBreaker::record_egress(300);
+
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator(), (500, 100));
+	});
+}
+
+#[test]
+fn record_egress_should_decay_before_adding_when_time_has_passed() {
+	ExtBuilder::default().build().execute_with(|| {
+		set_limit(10_000);
+		pallet_timestamp::Pallet::<Test>::set_timestamp(0);
+		assert_ok!(CircuitBreaker::note_egress(1_000));
+
+		pallet_timestamp::Pallet::<Test>::set_timestamp(DAY / 2);
+		CircuitBreaker::record_egress(100);
+
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator(), (600, DAY / 2));
+	});
+}
+
+#[test]
+fn record_egress_should_do_nothing_when_limit_is_not_configured() {
+	ExtBuilder::default().build().execute_with(|| {
+		GlobalWithdrawLimitConfig::<Test>::kill();
+
+		CircuitBreaker::record_egress(100);
+
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator(), (0, 0));
+	});
+}
+
+#[test]
+fn ensure_xcm_withdraw_can_proceed_should_fail_when_buffered_plus_amount_reaches_limit() {
+	ExtBuilder::default().build().execute_with(|| {
+		set_limit(1_000);
+		assert_ok!(CircuitBreaker::note_egress(400));
+
+		assert_ok!(CircuitBreaker::ensure_xcm_withdraw_can_proceed(100, 499));
+		assert_eq!(
+			CircuitBreaker::ensure_xcm_withdraw_can_proceed(100, 500),
+			Err(Error::<Test>::GlobalWithdrawLimitExceeded.into())
+		);
+	});
+}

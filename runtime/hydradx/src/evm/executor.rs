@@ -4,15 +4,17 @@ use evm::{
 	ExitError, ExitReason,
 };
 use fp_evm::Vicinity;
+use fp_evm::WeightInfo;
 use frame_support::storage::with_transaction;
 use frame_support::traits::Get;
+use frame_support::weights::Weight;
 use frame_system;
-use hydradx_traits::evm::{CallContext, CallResult, EVM};
+use hydradx_traits::evm::{nested_evm, CallContext, CallResult, EVM};
 use pallet_evm::runner::stack::SubstrateStackState;
 use pallet_evm::{
 	self, runner::Runner as EvmRunnerT, AccountProvider as EvmAccountProviderT, AddressMapping as EvmAddressMappingT,
 };
-use pallet_evm::{AccountProvider, AddressMapping, Config};
+use pallet_evm::{AccountProvider, AddressMapping, Config, GasWeightMapping};
 use sp_core::{H160, U256};
 use sp_runtime::{DispatchError, TransactionOutcome};
 use sp_std::vec;
@@ -21,6 +23,26 @@ use sp_std::vec::Vec;
 pub type BalanceOf<T> =
 	<<T as pallet_evm::Config>::Currency as frame_support::traits::Currency<pallet_evm::AccountIdOf<T>>>::Balance;
 pub type NonceIdOf<T> = <<T as Config>::AccountProvider as AccountProvider>::Nonce;
+
+/// tracks a nested call's proof size, limited only by the active meter's proof budget: the fixed gas
+/// limits of nested calls budget standard gas, not proof
+fn nested_weight_limit(proof_limit: Option<u64>) -> Weight {
+	Weight::from_parts(u64::MAX, proof_limit.unwrap_or(u64::MAX))
+}
+
+/// reports a finished nested call to the active nested-evm meter; `gas` is standard gas within the
+/// call's own limit (the dispatcher charges extra gas in full), proof size goes separately
+/// under a budget, an out-of-gas error or an empty revert (how a proxy reports its delegate running
+/// out) means the caller ran out, not that the call failed
+fn report_nested<T: Config>(gas: u64, result: &CallResult, proof_size: u64, capped: bool) {
+	let ref_time = <T as Config>::GasWeightMapping::gas_to_weight(gas, false).ref_time();
+	let ran_out = match result.exit_reason {
+		ExitReason::Error(ExitError::OutOfGas) => true,
+		ExitReason::Revert(_) => result.value.is_empty(),
+		_ => false,
+	};
+	nested_evm::record(gas, Weight::from_parts(ref_time, proof_size), capped && ran_out);
+}
 
 pub struct Executor<R>(sp_std::marker::PhantomData<R>);
 
@@ -32,7 +54,7 @@ where
 	pallet_evm::AccountIdOf<T>: From<T::AccountId>,
 	NonceIdOf<T>: Into<T::Nonce>,
 {
-	pub fn execute<'config, F>(origin: H160, gas: u64, f: F) -> CallResult
+	pub fn execute<'config, F>(origin: H160, gas: u64, proof_limit: Option<u64>, f: F) -> CallResult
 	where
 		F: for<'precompiles> FnOnce(
 			&mut StackExecutor<'config, 'precompiles, SubstrateStackState<'_, 'config, T>, T::PrecompilesType>,
@@ -44,7 +66,9 @@ where
 		let config = <T as Config>::config();
 		let precompiles = T::PrecompilesValue::get();
 		let metadata = StackSubstateMetadata::new(gas, config);
-		let state = SubstrateStackState::new(&vicinity, metadata, None, None);
+		let weight_info =
+			WeightInfo::new_from_weight_limit(Some(nested_weight_limit(proof_limit)), Some(0)).unwrap_or(None);
+		let state = SubstrateStackState::new(&vicinity, metadata, weight_info, None);
 		let account = T::AddressMapping::into_account_id(origin);
 		let nonce = T::AccountProvider::account_nonce(&account.clone().into());
 		let mut executor = StackExecutor::new_with_precompiles(state, config, &precompiles);
@@ -64,7 +88,8 @@ where
 {
 	fn call(context: CallContext, data: Vec<u8>, value: U256, gas: u64) -> CallResult {
 		let extra_gas = pallet_dispatcher::Pallet::<T>::extra_gas();
-		let gas_limit = gas.saturating_add(extra_gas);
+		let limits = nested_evm::limits(gas.saturating_add(extra_gas));
+		let gas_limit = limits.gas_limit;
 		log::trace!(target: "evm::executor", "Call with extra gas {extra_gas:?}");
 
 		let source_evm_address = context.sender;
@@ -86,18 +111,33 @@ where
 			vec![],
 			false, // is_transactional - we dont need to check for  EIP-3607, and it also makes the payed fee zeo
 			false, // validate
-			None,  // weight_limit
-			None,  // proof_size_base_cost
+			Some(nested_weight_limit(limits.proof_limit)),
+			Some(0), // proof_size_base_cost
 			evm_config,
 		);
 
+		let (standard_gas, proof_size) = match &call_info_result {
+			Ok(info) => (
+				info.used_gas.standard.try_into().unwrap_or(u64::MAX),
+				info.weight_info
+					.as_ref()
+					.and_then(|w| w.proof_size_usage)
+					.unwrap_or_default(),
+			),
+			Err(_) => (0, 0),
+		};
+		let metered = |result: CallResult| {
+			report_nested::<T>(standard_gas.min(gas), &result, proof_size, limits.capped);
+			result
+		};
+
 		frame_system::Account::<T>::mutate(source_account_id.clone(), |a| a.nonce = original_nonce);
 
-		match call_info_result {
+		metered(match call_info_result {
 			Ok(info) => {
 				log::trace!(target: "evm::executor", "Call executed - used gas {:?}", info.used_gas);
 				if extra_gas > 0 {
-					match u64::try_from(info.used_gas.effective) {
+					match u64::try_from(info.used_gas.standard) {
 						Ok(standard_gas_u64) => {
 							let extra_gas_used = standard_gas_u64.saturating_sub(gas);
 							log::trace!(target: "evm::executor", "Used extra gas -{extra_gas_used:?}");
@@ -106,13 +146,13 @@ where
 						Err(_) => {
 							log::error!(target: "evm::executor", "Gas value too large to fit into u64");
 							let exit_reason = ExitReason::Error(ExitError::OutOfGas);
-							return CallResult {
+							return metered(CallResult {
 								exit_reason,
 								value: Vec::new(),
 								contract: context.contract,
 								gas_used: U256::from(gas_limit),
 								gas_limit: U256::from(gas_limit),
-							};
+							});
 						}
 					}
 				}
@@ -120,7 +160,7 @@ where
 					exit_reason: info.exit_reason,
 					value: info.value,
 					contract: context.contract,
-					gas_used: info.used_gas.effective,
+					gas_used: info.used_gas.standard,
 					gas_limit: U256::from(gas_limit),
 				}
 			}
@@ -136,18 +176,20 @@ where
 					gas_limit: U256::from(gas_limit),
 				}
 			}
-		}
+		})
 	}
 
 	fn view(context: CallContext, data: Vec<u8>, gas: u64) -> CallResult {
 		let extra_gas = pallet_dispatcher::Pallet::<T>::extra_gas();
-		let gas_limit = gas.saturating_add(extra_gas);
+		let limits = nested_evm::limits(gas.saturating_add(extra_gas));
+		let gas_limit = limits.gas_limit;
+		let mut proof_size = 0u64;
 		log::trace!(target: "evm::executor", "View call with extra gas {extra_gas:?}");
 
 		let mut extra_gas_used = 0u64;
 
 		let result = with_transaction(|| {
-			let result = Self::execute(context.origin, gas_limit, |executor| {
+			let result = Self::execute(context.origin, gas_limit, limits.proof_limit, |executor| {
 				let result = executor.transact_call(
 					context.sender,
 					context.contract,
@@ -158,6 +200,11 @@ where
 					vec![],
 				);
 				let gas_used_val = executor.used_gas();
+				proof_size = executor
+					.state()
+					.weight_info()
+					.and_then(|w| w.proof_size_usage)
+					.unwrap_or_default();
 				if extra_gas > 0 {
 					extra_gas_used = gas_used_val.saturating_sub(gas);
 					log::trace!(target: "evm::executor", "View used extra gas -{extra_gas_used:?}");
@@ -184,6 +231,8 @@ where
 			log::trace!(target: "evm::executor", "Used extra gas -{extra_gas_used:?}");
 			pallet_dispatcher::Pallet::<T>::decrease_extra_gas(extra_gas_used);
 		}
+		let standard_gas = result.gas_used.try_into().unwrap_or(u64::MAX);
+		report_nested::<T>(standard_gas.min(gas), &result, proof_size, limits.capped);
 		result
 	}
 }
