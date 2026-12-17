@@ -177,6 +177,7 @@ pub(crate) fn build_extrinsic(
 	let omnipool = Arc::make_mut(&mut state.0);
 	omnipool.hub_sells_disabled = !hub_sells_allowed;
 	omnipool.fill_slip_fee_levels::<hydradx_runtime::Runtime>(&read_storage);
+	omnipool.fill_protocol_fee_consumed::<hydradx_runtime::Runtime>(&read_storage);
 	Arc::make_mut(&mut state.1).fill_asset_tradability::<hydradx_runtime::Runtime>(&read_storage);
 	// Reseed every solve — blocking-pool threads are reused.
 	ED_TL.with(|m| {

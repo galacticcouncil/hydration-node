@@ -65,6 +65,23 @@ thread_local! {
 	pub static HDX_EXISTENTIAL_DEPOSIT: RefCell<Balance> = const { RefCell::new(1) };
 }
 
+thread_local! {
+	pub static REDIRECT: RefCell<Option<AccountId>> = const { RefCell::new(None) };
+}
+
+pub const REDIRECT_ACCOUNT: AccountId = 300;
+
+pub fn set_redirect(account: Option<AccountId>) {
+	REDIRECT.with(|v| *v.borrow_mut() = account);
+}
+
+pub struct Redirect;
+impl frame_support::traits::Get<Option<AccountId>> for Redirect {
+	fn get() -> Option<AccountId> {
+		REDIRECT.with(|v| *v.borrow())
+	}
+}
+
 pub fn set_hdx_existential_deposit(value: Balance) {
 	HDX_EXISTENTIAL_DEPOSIT.with(|v| *v.borrow_mut() = value);
 }
@@ -327,6 +344,7 @@ impl pallet_fee_processor::Config for Test {
 	type MaxConversionsPerBlock = MaxConversionsPerBlock;
 	type FeeReceivers = (StakingFeeReceiver, ReferralsFeeReceiver);
 	type HdxFeeReceivers = (HdxStakingFeeReceiver, HdxReferralsFeeReceiver);
+	type Redirect = Redirect;
 	type WeightInfo = ();
 }
 
@@ -357,6 +375,7 @@ impl ExtBuilder {
 	pub fn build(self) -> sp_io::TestExternalities {
 		// Reset before genesis so endowments are assimilated against the default ED.
 		set_hdx_existential_deposit(1);
+		set_redirect(None);
 		let mut t = frame_system::GenesisConfig::<Test>::default().build_storage().unwrap();
 
 		let native_endowed: Vec<(AccountId, Balance)> = self

@@ -26,7 +26,7 @@
 //                  $$$
 
 use crate::mock::*;
-use crate::{AaveGasLimits, Error, Event, IsTestnet, Pallet as Parameters, RelayParentOffsetOverride};
+use crate::{AaveGasLimits, Error, Event, FeeStream, IsTestnet, Pallet as Parameters, RelayParentOffsetOverride};
 use frame_support::{assert_noop, assert_ok};
 use sp_runtime::DispatchError::BadOrigin;
 
@@ -280,5 +280,78 @@ fn resume_xcm_should_fail_when_origin_is_emergency_member() {
 		assert_ok!(Parameters::<Test>::suspend_xcm(RuntimeOrigin::signed(BOB)));
 
 		assert_noop!(Parameters::<Test>::resume_xcm(RuntimeOrigin::signed(BOB)), BadOrigin);
+	});
+}
+
+#[test]
+fn set_fee_receiver_should_store_receiver_for_that_stream_when_origin_is_root() {
+	ExtBuilder.build().execute_with(|| {
+		assert_ok!(Parameters::<Test>::set_fee_receiver(
+			RuntimeOrigin::root(),
+			FeeStream::Transaction,
+			Some(BOB)
+		));
+
+		assert_eq!(Parameters::<Test>::fee_receiver(FeeStream::Transaction), Some(BOB));
+		assert_eq!(Parameters::<Test>::fee_receiver(FeeStream::IceMatched), None);
+		System::assert_last_event(
+			Event::FeeReceiverSet {
+				stream: FeeStream::Transaction,
+				receiver: Some(BOB),
+			}
+			.into(),
+		);
+	});
+}
+
+#[test]
+fn set_fee_receiver_should_clear_receiver_when_none_is_given() {
+	ExtBuilder.build().execute_with(|| {
+		assert_ok!(Parameters::<Test>::set_fee_receiver(
+			RuntimeOrigin::root(),
+			FeeStream::IceMatched,
+			Some(BOB)
+		));
+
+		assert_ok!(Parameters::<Test>::set_fee_receiver(
+			RuntimeOrigin::root(),
+			FeeStream::IceMatched,
+			None
+		));
+
+		assert_eq!(Parameters::<Test>::fee_receiver(FeeStream::IceMatched), None);
+	});
+}
+
+#[test]
+fn set_fee_receiver_should_fail_when_origin_is_not_root() {
+	ExtBuilder.build().execute_with(|| {
+		assert_noop!(
+			Parameters::<Test>::set_fee_receiver(RuntimeOrigin::signed(BOB), FeeStream::Transaction, Some(BOB)),
+			BadOrigin
+		);
+	});
+}
+
+#[test]
+fn set_fee_receiver_should_whitelist_receiver_against_dusting_when_receiver_is_set() {
+	ExtBuilder.build().execute_with(|| {
+		assert_ok!(Parameters::<Test>::set_fee_receiver(
+			RuntimeOrigin::root(),
+			FeeStream::OmnipoolAsset,
+			Some(BOB)
+		));
+
+		assert_eq!(DUST_WHITELIST.with(|v| v.borrow().clone()), vec![BOB]);
+	});
+}
+
+#[test]
+fn set_fee_receiver_should_fail_when_receiver_holds_less_than_native_minimum_balance() {
+	ExtBuilder.build().execute_with(|| {
+		assert_noop!(
+			Parameters::<Test>::set_fee_receiver(RuntimeOrigin::root(), FeeStream::OmnipoolProtocol, Some(ALICE)),
+			Error::<Test>::FeeReceiverNotFunded
+		);
 	});
 }

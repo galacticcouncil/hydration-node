@@ -235,6 +235,41 @@ fn dca_trade_should_receive_whole_output_when_solved_alone() {
 }
 
 #[test]
+fn matched_fee_should_go_to_receiver_when_ice_fee_receiver_is_set() {
+	let alice: AccountId = ALICE.into();
+	let bob: AccountId = BOB.into();
+	let receiver: AccountId = [0x77; 32].into();
+	with_snapshot(
+		&[
+			(alice.clone(), HDX, 2 * OPPOSITE_HDX_IN),
+			(bob.clone(), BNC, 2 * OPPOSITE_BNC_IN),
+			(receiver.clone(), HDX, UNIT),
+		],
+		|| {
+			let pot = fee_receiver();
+			assert_ok!(hydradx_runtime::Parameters::set_fee_receiver(
+				RuntimeOrigin::root(),
+				pallet_parameters::FeeStream::IceMatched,
+				Some(receiver.clone())
+			));
+			submit_swap(&alice, HDX, BNC, OPPOSITE_HDX_IN, OPPOSITE_BNC_MIN_OUT);
+			submit_swap(&bob, BNC, HDX, OPPOSITE_BNC_IN, OPPOSITE_HDX_MIN_OUT);
+			seed_pot(HDX, POT_HDX);
+			seed_pot(BNC, POT_SEED_BNC);
+			let pot_hdx = free(HDX, &pot);
+			let pot_bnc = free(BNC, &pot);
+
+			solve();
+
+			assert_eq!(free(HDX, &receiver) - UNIT, PIN_FEE_HDX);
+			assert_eq!(free(BNC, &receiver), PIN_FEE_BNC);
+			assert_eq!(free(HDX, &pot), pot_hdx);
+			assert_eq!(free(BNC, &pot), pot_bnc);
+		},
+	);
+}
+
+#[test]
 fn opposite_intents_should_receive_whole_net_trade_output_when_solved_by_v4() {
 	let alice: AccountId = ALICE.into();
 	let bob: AccountId = BOB.into();

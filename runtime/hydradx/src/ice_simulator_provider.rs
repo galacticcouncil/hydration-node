@@ -45,7 +45,7 @@ fn registered<T: Ord>(extract: impl Fn(&ice_support::RoutingTarget) -> Option<Ve
 
 pub struct Omnipool<T>(PhantomData<T>);
 
-impl<T: pallet_omnipool::Config<AssetId = AssetId>> OmnipoolDataProvider for Omnipool<T> {
+impl<T: pallet_omnipool::Config<AssetId = AssetId> + pallet_parameters::Config> OmnipoolDataProvider for Omnipool<T> {
 	type AccountId = T::AccountId;
 
 	fn protocol_account() -> Self::AccountId {
@@ -90,6 +90,10 @@ impl<T: pallet_omnipool::Config<AssetId = AssetId>> OmnipoolDataProvider for Omn
 
 	fn slip_fee_levels() -> impl Iterator<Item = (AssetId, pallet_omnipool::types::SlipFeeLevels)> {
 		pallet_omnipool::pallet::SlipFeeLevel::<T>::iter()
+	}
+
+	fn protocol_fee_consumed() -> bool {
+		pallet_parameters::FeeReceiver::<T>::contains_key(pallet_parameters::FeeStream::OmnipoolProtocol)
 	}
 }
 
