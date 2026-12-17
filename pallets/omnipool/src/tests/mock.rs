@@ -82,6 +82,7 @@ thread_local! {
 	pub static WITHDRAWAL_FEE: RefCell<Permill> = const { RefCell::new(Permill::from_percent(0)) };
 	pub static WITHDRAWAL_ADJUSTMENT: RefCell<(u32,u32, bool)> = const { RefCell::new((0u32,0u32, false)) };
 	pub static ON_TRADE_WITHDRAWAL: RefCell<Permill> = const { RefCell::new(Permill::from_percent(0)) };
+	pub static PROTOCOL_FEE_CONSUMED: RefCell<bool> = const { RefCell::new(false) };
 	pub static ON_TRADE_WITHDRAWAL_EXTRA: RefCell<Balance> = const { RefCell::new(0) };
 }
 
@@ -285,6 +286,7 @@ impl Default for ExtBuilder {
 		WITHDRAWAL_ADJUSTMENT.with(|v| {
 			*v.borrow_mut() = (0, 0, false);
 		});
+		PROTOCOL_FEE_CONSUMED.with(|v| *v.borrow_mut() = false);
 		ON_TRADE_WITHDRAWAL.with(|v| {
 			*v.borrow_mut() = Permill::from_percent(0);
 		});
@@ -815,26 +817,16 @@ impl OmnipoolHooks<RuntimeOrigin, AccountId, AssetId, Balance> for MockHooks {
 		fee_account: AccountId,
 		amount: Balance,
 	) -> Result<Option<(Balance, AccountId)>, Self::Error> {
-		if amount == 0 {
+		if !PROTOCOL_FEE_CONSUMED.with(|v| *v.borrow()) {
 			return Ok(None);
 		}
-		if amount < 400_000_000 {
-			//less than ED -> dust
-			<Tokens as MultiCurrency<AccountId>>::withdraw(
-				LRNA,
-				&fee_account,
-				amount,
-				frame_support::traits::ExistenceRequirement::AllowDeath,
-			)?;
-		} else {
-			<Tokens as MultiCurrency<AccountId>>::transfer(
-				LRNA,
-				&fee_account,
-				&PROTOCOL_FEE_COLLECTOR,
-				amount,
-				frame_support::traits::ExistenceRequirement::AllowDeath,
-			)?;
-		}
+		<Tokens as MultiCurrency<AccountId>>::transfer(
+			LRNA,
+			&fee_account,
+			&PROTOCOL_FEE_COLLECTOR,
+			amount,
+			ExistenceRequirement::AllowDeath,
+		)?;
 		Ok(Some((amount, PROTOCOL_FEE_COLLECTOR)))
 	}
 }

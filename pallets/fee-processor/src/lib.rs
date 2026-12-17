@@ -14,6 +14,7 @@ pub type Balance = u128;
 pub mod pallet {
 	use super::*;
 	use frame_support::pallet_prelude::*;
+	use frame_support::storage::with_storage_layer;
 	use frame_support::traits::fungibles::{Inspect, Mutate};
 	use frame_support::traits::tokens::Preservation;
 	use frame_support::PalletId;
@@ -61,6 +62,10 @@ pub mod pallet {
 		/// Fee receivers for direct HDX fees (may differ from FeeReceivers).
 		/// For example, HDX fees may skip certain receivers and redistribute their share.
 		type HdxFeeReceivers: FeeReceiver<Self::AccountId, Self::AssetId, Balance, Error = DispatchError>;
+
+		/// When set, the whole share of a trade fee goes to this account in the asset it was paid in,
+		/// and the receivers above get nothing.
+		type Redirect: Get<Option<Self::AccountId>>;
 
 		/// Weight information.
 		type WeightInfo: WeightInfo;
@@ -209,6 +214,30 @@ pub mod pallet {
 			}
 
 			let is_hdx = asset == T::HdxAssetId::get();
+
+			if let Some(redirect) = T::Redirect::get() {
+				let share = if is_hdx {
+					T::HdxFeeReceivers::percentage()
+				} else {
+					T::FeeReceivers::percentage()
+				};
+				let take = share.mul_floor(amount);
+				// A trade must not fail because the redirect cannot take its fee: the receivers get it then.
+				let sent = take > 0
+					&& with_storage_layer(|| {
+						T::Currency::transfer(asset, &source, &redirect, take, Preservation::Expendable)
+					})
+					.is_ok();
+				if sent {
+					Self::deposit_event(Event::FeeReceived {
+						asset,
+						amount: take,
+						trader: Some(trader),
+					});
+					return Ok(Some((take, redirect)));
+				}
+			}
+
 			let destinations = if is_hdx {
 				T::HdxFeeReceivers::destinations()
 			} else {

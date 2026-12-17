@@ -393,7 +393,7 @@ impl pallet_omnipool::Config for Runtime {
 	type NFTHandler = Uniques;
 	type WeightInfo = weights::pallet_omnipool::HydraWeight<Runtime>;
 	type OmnipoolHooks =
-		OmnipoolHookAdapter<Self::RuntimeOrigin, NativeAssetId, LRNA, Runtime, Currencies, TreasuryAccount>;
+		OmnipoolHookAdapter<Self::RuntimeOrigin, NativeAssetId, LRNA, Runtime, Currencies, OmnipoolProtocolFeeReceiver>;
 	type PriceBarrier = (
 		EnsurePriceWithin<
 			AccountId,
@@ -1680,6 +1680,27 @@ parameter_types! {
 	pub IceFeeReceiver: AccountId = IceFeeReceiverPalletId::get().into_account_truncating();
 }
 
+pub struct OmnipoolProtocolFeeReceiver;
+impl Get<Option<AccountId>> for OmnipoolProtocolFeeReceiver {
+	fn get() -> Option<AccountId> {
+		Parameters::fee_receiver(pallet_parameters::FeeStream::OmnipoolProtocol)
+	}
+}
+
+pub struct OmnipoolAssetFeeReceiver;
+impl Get<Option<AccountId>> for OmnipoolAssetFeeReceiver {
+	fn get() -> Option<AccountId> {
+		Parameters::fee_receiver(pallet_parameters::FeeStream::OmnipoolAsset)
+	}
+}
+
+pub struct IceMatchedFeeReceiver;
+impl Get<AccountId> for IceMatchedFeeReceiver {
+	fn get() -> AccountId {
+		Parameters::fee_receiver(pallet_parameters::FeeStream::IceMatched).unwrap_or_else(IceFeeReceiver::get)
+	}
+}
+
 /// Simulator configuration for the ICE pallet
 /// Bundles simulators and route discovery strategy for the solver
 pub struct HydrationSimulatorConfig;
@@ -1728,7 +1749,7 @@ impl pallet_ice::Config for Runtime {
 	type Currency = Currencies;
 	type PalletId = IcePalletId;
 	type MatchedFee = IceFee;
-	type FeeReceiver = IceFeeReceiver;
+	type FeeReceiver = IceMatchedFeeReceiver;
 	type AuthorityOrigin = EitherOf<EnsureRoot<Self::AccountId>, TechCommitteeMajority>;
 	type RegistryHandler = AssetRegistry;
 	type Simulator = HydrationSimulatorConfig;
@@ -2272,5 +2293,6 @@ impl pallet_fee_processor::Config for Runtime {
 		HdxStakingFeeReceiver,
 		ReferralsFeeReceiver,
 	);
+	type Redirect = OmnipoolAssetFeeReceiver;
 	type WeightInfo = weights::pallet_fee_processor::HydraWeight<Runtime>;
 }

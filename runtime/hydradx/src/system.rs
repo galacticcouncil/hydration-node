@@ -18,7 +18,8 @@
 use super::*;
 
 use crate::origins::GeneralAdmin;
-use pallet_transaction_multi_payment::{DepositAll, TransferFees, WeightInfo};
+use pallet_parameters::FeeStream;
+use pallet_transaction_multi_payment::{DepositAll, DepositFee, TransferFees, WeightInfo};
 use pallet_transaction_payment::{Multiplier, TargetedFeeAdjustment};
 use primitives::constants::{
 	chain::{
@@ -623,6 +624,8 @@ impl pallet_parameters::Config for Runtime {
 		frame_system::EnsureSignedBy<TechCommAccounts, AccountId>,
 		Self::AuthorityOrigin,
 	>;
+	type DustWhitelist = Duster;
+	type NativeCurrency = Balances;
 }
 
 /// Parameterized slow adjusting fee updated based on
@@ -675,10 +678,27 @@ parameter_types! {
 	pub MaximumMultiplier: Multiplier = Multiplier::saturating_from_integer(320);
 }
 
+pub struct TransactionFeeReceiver;
+impl Get<AccountId> for TransactionFeeReceiver {
+	fn get() -> AccountId {
+		Parameters::fee_receiver(FeeStream::Transaction).unwrap_or_else(TreasuryAccount::get)
+	}
+}
+
+/// A fee the receiver cannot take goes to the Treasury, because a failed deposit makes the paying
+/// transaction invalid.
+pub struct DepositFeeOrToTreasury;
+impl DepositFee<AccountId, AssetId, Balance> for DepositFeeOrToTreasury {
+	fn deposit_fee(who: &AccountId, currency: AssetId, amount: Balance) -> DispatchResult {
+		frame_support::storage::with_storage_layer(|| DepositAll::<Runtime>::deposit_fee(who, currency, amount))
+			.or_else(|_| DepositAll::<Runtime>::deposit_fee(&TreasuryAccount::get(), currency, amount))
+	}
+}
+
 impl pallet_transaction_payment::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
 	type OnChargeTransaction =
-		TransferFees<Runtime, Currencies, DepositAll<Runtime>, TreasuryAccount, IgnoreWithdrawFuse<Runtime>>;
+		TransferFees<Runtime, Currencies, DepositFeeOrToTreasury, TransactionFeeReceiver, IgnoreWithdrawFuse<Runtime>>;
 	type OperationalFeeMultiplier = ();
 	type WeightToFee = WeightToFee;
 	type LengthToFee = ConstantMultiplier<Balance, TransactionByteFee>;

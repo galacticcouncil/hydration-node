@@ -18,7 +18,8 @@
 //                  :?Y!                    Licensed under the Apache License, Version 2.0 (the "License");
 //                                          you may not use this file except in compliance with the License.
 //                                          http://www.apache.org/licenses/LICENSE-2.0
-use crate::{Runtime, TreasuryAccount};
+use crate::system::{DepositFeeOrToTreasury, TransactionFeeReceiver};
+use crate::Runtime;
 use frame_support::dispatch::DispatchResult;
 use frame_support::traits::tokens::{Fortitude, Precision, Preservation};
 use frame_support::traits::{Get, IsType, TryDrop};
@@ -26,7 +27,7 @@ use hydra_dx_math::ema::EmaPrice;
 use hydradx_traits::circuit_breaker::WithdrawFuseControl;
 use hydradx_traits::AccountFeeCurrency;
 use pallet_evm::{AddressMapping, Error};
-use pallet_transaction_multi_payment::{DepositAll, DepositFee};
+use pallet_transaction_multi_payment::DepositFee;
 use primitives::{AccountId, AssetId, Balance};
 use sp_runtime::helpers_128bit::multiply_by_rational_with_rounding;
 use sp_runtime::traits::Convert;
@@ -327,9 +328,8 @@ impl OnUnbalanced<EvmPaymentInfo<EmaPrice>> for DepositEvmFeeToTreasury {
 	// this is called from pallet_evm for Ethereum-based transactions
 	// (technically, it calls on_unbalanced, which calls this when non-zero)
 	fn on_nonzero_unbalanced(payment_info: EvmPaymentInfo<EmaPrice>) {
-		let treasury = TreasuryAccount::get();
-		let mut result =
-			DepositAll::<crate::Runtime>::deposit_fee(&treasury, payment_info.asset_id, payment_info.amount);
+		let receiver = TransactionFeeReceiver::get();
+		let mut result = DepositFeeOrToTreasury::deposit_fee(&receiver, payment_info.asset_id, payment_info.amount);
 		if result.is_err() {
 			// Bound ERC-20 (aToken) settlements draw on the holding pot, and rebasing
 			// rounding can leave the pot a wei or two short of the computed amount.
@@ -341,11 +341,8 @@ impl OnUnbalanced<EvmPaymentInfo<EmaPrice>> for DepositEvmFeeToTreasury {
 					hydradx_traits::evm::CallContext::new_view(contract),
 					crate::evm::HOLDING_ADDRESS,
 				);
-				result = DepositAll::<crate::Runtime>::deposit_fee(
-					&treasury,
-					payment_info.asset_id,
-					payment_info.amount.min(pot),
-				);
+				result =
+					DepositFeeOrToTreasury::deposit_fee(&receiver, payment_info.asset_id, payment_info.amount.min(pot));
 			}
 		}
 		debug_assert_eq!(result, Ok(()));

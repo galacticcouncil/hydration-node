@@ -37,7 +37,9 @@ mod tests;
 pub use pallet::*;
 
 use frame_support::pallet_prelude::*;
+use frame_support::traits::fungible::Inspect;
 use frame_system::pallet_prelude::OriginFor;
+use hydradx_traits::pools::DustRemovalAccountWhitelist;
 use sp_core::H160;
 
 /// EVM gas limits the Aave trade executor caps its calls with.
@@ -50,6 +52,19 @@ pub struct AaveGasLimits {
 	pub view: u64,
 	/// `getReservesList()` walks every reserve, so its cost grows with the market.
 	pub reserves_list: u64,
+}
+
+/// A stream of fees whose receiver governance can set.
+#[derive(Clone, Copy, Encode, Decode, DecodeWithMemTracking, Eq, PartialEq, RuntimeDebug, TypeInfo, MaxEncodedLen)]
+pub enum FeeStream {
+	/// Fees of Substrate and of Ethereum transactions.
+	Transaction,
+	/// The fee ICE takes on matched volume.
+	IceMatched,
+	/// The share of the Omnipool asset fee that leaves the pool.
+	OmnipoolAsset,
+	/// The Omnipool protocol fee, paid in the hub asset.
+	OmnipoolProtocol,
 }
 
 #[frame_support::pallet]
@@ -65,6 +80,12 @@ pub mod pallet {
 		/// Origin allowed to stop all XCM in one call. Meant to be wider than `AuthorityOrigin`
 		/// (e.g. any single technical committee member), as it can only stop, never resume.
 		type EmergencyOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+
+		/// A fee receiver is added here, so it can take fees below a token's minimum balance.
+		type DustWhitelist: DustRemovalAccountWhitelist<Self::AccountId, Error = DispatchError>;
+
+		/// A fee receiver must hold the minimum balance of this currency, or it cannot take smaller fees in it.
+		type NativeCurrency: Inspect<Self::AccountId>;
 	}
 
 	#[pallet::event]
@@ -88,12 +109,19 @@ pub mod pallet {
 		XcmSuspended,
 		/// Both outbound and inbound XCM were resumed.
 		XcmResumed,
+		/// The receiver of a fee stream was set, or cleared back to the runtime's own receiver.
+		FeeReceiverSet {
+			stream: FeeStream,
+			receiver: Option<T::AccountId>,
+		},
 	}
 
 	#[pallet::error]
 	pub enum Error<T> {
 		AlreadySuspended,
 		AlreadyResumed,
+		/// The fee receiver holds less than the minimum balance of the native currency.
+		FeeReceiverNotFunded,
 	}
 
 	#[pallet::pallet]
@@ -120,6 +148,10 @@ pub mod pallet {
 	#[pallet::storage]
 	#[pallet::getter(fn aave_gas_limits)]
 	pub type AaveGasLimitsOverride<T> = StorageValue<_, AaveGasLimits, OptionQuery>;
+
+	#[pallet::storage]
+	#[pallet::getter(fn fee_receiver)]
+	pub type FeeReceiver<T: Config> = StorageMap<_, Twox64Concat, FeeStream, T::AccountId, OptionQuery>;
 
 	#[pallet::storage]
 	#[pallet::getter(fn uniswap_v3_factory)]
@@ -346,6 +378,40 @@ pub mod pallet {
 			XcmExecutionSuspended::<T>::kill();
 
 			Self::deposit_event(Event::XcmResumed);
+			Ok(())
+		}
+
+		/// Set the account a fee stream is paid to.
+		///
+		/// `None` restores the runtime's own receiver. A receiver must hold the minimum balance of the
+		/// native currency and is whitelisted against dusting, so that it can take a fee of any size.
+		/// Who controls the account is not checked: fees paid to an account that nobody controls are lost.
+		///
+		/// Parameters:
+		/// - `origin`: Must be Root
+		/// - `stream`: The fee stream to point at `receiver`
+		/// - `receiver`: The account to pay, or `None` for the runtime's own receiver
+		///
+		/// Emits `FeeReceiverSet` event when successful.
+		///
+		#[pallet::call_index(8)]
+		#[pallet::weight(T::DbWeight::get().reads_writes(1, 2))]
+		pub fn set_fee_receiver(
+			origin: OriginFor<T>,
+			stream: FeeStream,
+			receiver: Option<T::AccountId>,
+		) -> DispatchResult {
+			frame_system::ensure_root(origin)?;
+			if let Some(account) = &receiver {
+				ensure!(
+					T::NativeCurrency::balance(account) >= T::NativeCurrency::minimum_balance(),
+					Error::<T>::FeeReceiverNotFunded
+				);
+				T::DustWhitelist::add_account(account)?;
+			}
+			FeeReceiver::<T>::set(stream, receiver.clone());
+
+			Self::deposit_event(Event::FeeReceiverSet { stream, receiver });
 			Ok(())
 		}
 	}

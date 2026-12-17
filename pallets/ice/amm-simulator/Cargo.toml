@@ -1,6 +1,6 @@
 [package]
 name = "amm-simulator"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 
 [dependencies]
@@ -23,6 +23,7 @@ hex-literal = { workspace = true }
 pallet-liquidation = { workspace = true }
 sp-runtime = { workspace = true }
 pallet-omnipool = { workspace = true }
+pallet-parameters = { workspace = true }
 pallet-stableswap = { workspace = true }
 
 
@@ -46,5 +47,6 @@ std = [
     'pallet-liquidation/std',
     'sp-runtime/std',
     'pallet-omnipool/std',
+    'pallet-parameters/std',
     'pallet-stableswap/std',
 ]
