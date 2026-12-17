@@ -418,6 +418,9 @@ async fn start_node_impl(
 			let mut worker_cfg: pepl_worker::LiquidationTaskConfig = liquidation_worker_config.into();
 			worker_cfg.borrower_cache_path = cache_path;
 			worker_cfg.gate_oracles = pepl_worker::gate_oracles_from_priority_json(TX_PRIORITY_JSON);
+			if worker_cfg.oracle_update_call.is_empty() {
+				worker_cfg.oracle_update_call = pepl_worker::dia_contracts_from_priority_json(TX_PRIORITY_JSON);
+			}
 
 			let task = LiquidationTask::new(RuntimeClient::new(client.clone()), transaction_pool.clone(), worker_cfg);
 			pepl_status = Some(task.status.clone());

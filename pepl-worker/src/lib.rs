@@ -171,26 +171,32 @@ pub mod contracts {
 	// Account that calls the runtime API. Needs to have enough of WETH to pay for the runtime API call.
 	pub const RUNTIME_API_CALLER: EvmAddress = H160(hex!("33a5e905fB83FcFB62B0Dd1595DfBc06792E054e"));
 
-	// Account that signs the DIA oracle update transactions.
-	pub const ORACLE_SIGNER: &[EvmAddress] = &[
-		H160(hex!("33a5e905fB83FcFB62B0Dd1595DfBc06792E054e")),
-		H160(hex!("ff0c624016c873d359dde711b42a2f475a5a07d3")),
-	];
-
-	// Address of the DIA oracle contract.
-	pub const ORACLE_UPDATE_CALL: &[EvmAddress] = &[
-		H160(hex!("dee629af973ebf5bf261ace12ffd1900ac715f5e")),
-		H160(hex!("48ae7803cd09c48434e3fc5629f15fb76f0b5ce5")),
-	];
-
 	// Signer of the tx-priority entries that lift a gated oracle's `poke()`. `poke()` is
 	// permissionless, so a poke is reported under this signer whoever sent it.
 	pub const GATE_POKE_SIGNER: EvmAddress = H160([0u8; 20]);
+
+	// Signer of the tx-priority entry that lifts a DIA update, reported whoever sent it.
+	pub const DIA_UPDATE_SIGNER: EvmAddress = H160(hex!("0000000000000000000000000000000000000001"));
+
+	// Event DIA's intent oracle emits when it stores an update. It refuses one (bad signature, stale, duplicate)
+	// without reverting, emitting `IntentRejected` instead.
+	pub const DIA_UPDATE_STORED: H256 = H256(hex!("2650c7785ae31a8c40f6045aea9d3b47c04ec29b96698e93579310b65a3622cf"));
 }
+
+// First runtime whose liquidation pokes the price sources of its collateral and debt itself.
+pub const GATE_POKE_SPEC_VERSION: u32 = 466;
+
+// Blocks a DIA price seen in the pool is kept for a poke that has nothing new to copy yet.
+pub const DIA_PRICE_LIFETIME_BLOCKS: BlockNumber = 2;
 
 // Floor below which a poke is neither lifted nor acted on. Not a guarantee: the worker dry-runs
 // each poke with its own gas limit before liquidating behind it.
 pub const MIN_POKE_GAS_LIMIT: u64 = 60_000;
+
+// Gas limit a poke with nothing new yet needs before the worker counts on it to copy the DIA round pending for its
+// gate: its dry run reverts before that round lands, so it cannot tell. A copy charges up to 377,864 gas, proof-size
+// gas included (ETH and SOL gates, through DIA's decimals adapter).
+pub const MIN_COPY_POKE_GAS_LIMIT: u64 = 400_000;
 
 mod events {
 	use super::*;
@@ -586,13 +592,15 @@ pub struct LiquidationWorkerCli {
 	#[clap(long)]
 	pub runtime_api_caller: Option<EvmAddress>,
 
-	/// EVM address of the account that signs DIA oracle update.
+	/// EVM address of the account that signs DIA oracle update. Read by the v1 worker only: the v2
+	/// worker acts on a DIA update whoever sends it. Kept so an existing launch config still boots.
 	///
-	/// `--oracle-update-signer` is the v1 spelling, kept so an existing launch config still boots.
+	/// `--oracle-update-signer` is the v1 spelling.
 	#[clap(long, alias = "oracle-update-signer")]
 	pub oracle_signer: Option<Vec<EvmAddress>>,
 
-	/// EVM address of the DIA oracle update call.
+	/// EVM address of the DIA oracle update call. Defaults to the DIA contracts in the node's
+	/// tx-priority list.
 	#[clap(long)]
 	pub oracle_update_call_address: Option<Vec<EvmAddress>>,
 
@@ -655,10 +663,7 @@ pub struct LiquidationTaskConfig {
 	/// EVM address of the account that calls Runtime API. Account needs to have WETH balance.
 	pub api_caller: EvmAddress,
 
-	/// EVM address of the account that signs DIA oracle update.
-	pub oracle_signer: Vec<EvmAddress>,
-
-	/// EVM address of the DIA oracle update call.
+	/// DIA contracts whose pending `handleIntentUpdate` drives the fast path.
 	pub oracle_update_call: Vec<EvmAddress>,
 
 	/// Gated oracles whose pending `poke()` drives the fast path. Empty costs no extra runtime-API
@@ -687,6 +692,9 @@ impl From<LiquidationWorkerCli> for LiquidationTaskConfig {
 		if v.weight_reserve.is_some() {
 			log::warn!(target: LOG_TARGET, "--weight-reserve is a v1 flag and is IGNORED by the v2 worker: there is no worker-side block budget, the tx pool orders liquidations by unsigned_priority");
 		}
+		if v.oracle_signer.is_some() {
+			log::warn!(target: LOG_TARGET, "--oracle-signer is a v1 flag and is IGNORED by the v2 worker: a DIA update is acted on whoever sends it, after its dry run succeeds");
+		}
 		Self {
 			pool_address_providers: v.pool_address_provider,
 			pool_denylist: v.mm_pool_denylist,
@@ -696,10 +704,7 @@ impl From<LiquidationWorkerCli> for LiquidationTaskConfig {
 			// for tests and any non-node caller).
 			borrower_cache_path: None,
 			api_caller: v.runtime_api_caller.unwrap_or(contracts::RUNTIME_API_CALLER),
-			oracle_signer: v.oracle_signer.unwrap_or(contracts::ORACLE_SIGNER.to_vec()),
-			oracle_update_call: v
-				.oracle_update_call_address
-				.unwrap_or(contracts::ORACLE_UPDATE_CALL.to_vec()),
+			oracle_update_call: v.oracle_update_call_address.unwrap_or_default(),
 			gate_oracles: Vec::new(),
 			target_hf: v.target_hf.unwrap_or(TARGET_HF),
 			omniwatch_url: v.omniwatch_url.unwrap_or(OMNIWATCH_URL.to_string()),
@@ -720,8 +725,7 @@ impl Default for LiquidationTaskConfig {
 			discovery_enabled: true,
 			borrower_cache_path: None,
 			api_caller: contracts::RUNTIME_API_CALLER,
-			oracle_signer: contracts::ORACLE_SIGNER.to_vec(),
-			oracle_update_call: contracts::ORACLE_UPDATE_CALL.to_vec(),
+			oracle_update_call: Vec::new(),
 			gate_oracles: Vec::new(),
 			target_hf: TARGET_HF,
 			omniwatch_url: OMNIWATCH_URL.to_string(),
@@ -1345,136 +1349,19 @@ pub fn process_events_multi(
 	borrowers
 }
 
-/// Function checks if the transaction is DIA's oracle update transaction and returns `Transaction`
-/// or `None`.
-#[allow(dead_code)]
-pub(crate) fn is_oracle_update_tx(
-	extrinsic: &sp_runtime::generic::UncheckedExtrinsic<
-		hydradx_runtime::Address,
-		RuntimeCall,
-		hydradx_runtime::Signature,
-		hydradx_runtime::SignedExtra,
-	>,
-	allowed_signers: Vec<EvmAddress>,
-	allowed_callers: Vec<EvmAddress>,
-	log_prefix: &str,
-) -> Option<Transaction> {
-	let timer = Instant::now();
-	log::trace!(target: LOG_TARGET, "{log_prefix:?} is_oracle_update_tx()");
-
-	let RuntimeCall::Ethereum(pallet_ethereum::Call::transact { transaction }) = extrinsic.function.clone() else {
-		log::debug!(target: LOG_TARGET, "{:?} is_oracle_update_tx() finished, non evm transaction, elapsed: {:?}", log_prefix, timer.elapsed().as_nanos());
-		return None;
-	};
-
-	let action = match transaction {
-		Transaction::Legacy(ref legacy_transaction) => legacy_transaction.action,
-		Transaction::EIP2930(ref eip2930_transaction) => eip2930_transaction.action,
-		Transaction::EIP1559(ref eip1559_transaction) => eip1559_transaction.action,
-		Transaction::EIP7702(_) => {
-			log::debug!(target: LOG_TARGET, "{:?} is_oracle_update_tx() finished, unsupported EIP7702 tx, elapsed: {:?}", log_prefix, timer.elapsed().as_nanos());
-			return None;
-		}
-	};
-
-	let pallet_ethereum::TransactionAction::Call(caller) = action else {
-		log::debug!(target: LOG_TARGET, "{:?} is_oracle_update_tx() finished, no caller, elapsed: {:?}", log_prefix, timer.elapsed().as_nanos());
-		return None;
-	};
-
-	// check if the transaction is DIA oracle update
-	if !allowed_callers.contains(&caller) {
-		log::debug!(target: LOG_TARGET, "{:?} is_oracle_update_tx() finished, caller is not allowed, elapsed: {:?}", log_prefix, timer.elapsed().as_nanos());
-		return None;
-	}
-
-	// additional check to prevent running the worker for DIA oracle updates signed by invalid address
-	let Some(Ok(signer)) = extrinsic.function.check_self_contained() else {
-		log::debug!(target: LOG_TARGET, "{:?} is_oracle_update_tx() finished, signer is not self contained, elapsed: {:?}", log_prefix, timer.elapsed().as_nanos());
-		return None;
-	};
-
-	if !allowed_signers.contains(&signer) {
-		log::debug!(target: LOG_TARGET, "{:?} is_oracle_update_tx() finished, signer is not allowed, elapsed: {:?}", log_prefix, timer.elapsed().as_nanos());
-		return None;
-	}
-
-	log::debug!(target: LOG_TARGET, "{:?} is_oracle_update_tx() finished, elapsed: {:?}", log_prefix, timer.elapsed().as_nanos());
-	Some(transaction)
-}
-
-/// Parse a DIA oracle-update EVM transaction into `(base_asset_name_lowercase, new_price)` pairs.
-/// Handles both `setValue(string,uint128,uint128)` and `setMultipleValues(string[],uint256[])`.
-/// The DIA key is `"ASSET/USD"`; we keep the lowercased `ASSET` part. `new_price` is the DIA value
-/// (oracle 8-decimal USD, same scale as `Reserve.price`). Ports v1's `parse_oracle_transaction`.
-pub(crate) fn parse_oracle_price_updates(transaction: &Transaction) -> Vec<(String, U256)> {
-	let input = match transaction {
-		Transaction::Legacy(t) => &t.input,
-		Transaction::EIP2930(t) => &t.input,
-		Transaction::EIP1559(t) => &t.input,
-		Transaction::EIP7702(_) => return Vec::new(),
-	};
-	if input.len() < 4 {
-		return Vec::new();
-	}
-
-	let selector = &input[0..4];
-	// (dia_key, price) before splitting "ASSET/USD".
-	let mut raw: Vec<(String, U256)> = Vec::new();
-
-	if selector == Into::<u32>::into(pepl_worker_support::Function::SetValue).to_be_bytes() {
-		if let Ok(decoded) = ethabi::decode(
-			&[
-				ethabi::ParamType::String,
-				ethabi::ParamType::Uint(16),
-				ethabi::ParamType::Uint(16),
-			],
-			&input[4..],
-		) {
-			if let (Some(key), Some(price)) = (
-				decoded.first().and_then(|t| t.clone().into_string()),
-				decoded.get(1).and_then(|t| t.clone().into_uint()),
-			) {
-				raw.push((key, price));
-			}
-		}
-	} else if selector == Into::<u32>::into(pepl_worker_support::Function::SetMultipleValues).to_be_bytes() {
-		if let Ok(decoded) = ethabi::decode(
-			&[
-				ethabi::ParamType::Array(Box::new(ethabi::ParamType::String)),
-				ethabi::ParamType::Array(Box::new(ethabi::ParamType::Uint(32))),
-			],
-			&input[4..],
-		) {
-			if let (Some(keys), Some(vals)) = (
-				decoded.first().and_then(|t| t.clone().into_array()),
-				decoded.get(1).and_then(|t| t.clone().into_array()),
-			) {
-				for (k, v) in keys.iter().zip(vals.iter()) {
-					// DIA packs `value = (price << 128) | timestamp`; the price is the high 128 bits.
-					if let (Some(key), Some(packed)) = (k.clone().into_string(), v.clone().into_uint()) {
-						let le = packed.to_little_endian();
-						raw.push((key, U256::from_little_endian(&le[16..32])));
-					}
-				}
-			}
-		}
-	}
-
-	raw.into_iter()
-		.filter_map(|(key, price)| {
-			let base = key.split('/').next()?.trim_end_matches('\0').to_ascii_lowercase();
-			if base.is_empty() {
-				None
-			} else {
-				Some((base, price))
-			}
-		})
-		.collect()
-}
-
-/// `call_address` of every tx-priority entry signed by `contracts::GATE_POKE_SIGNER`.
+/// Gated oracles whose `poke()` the node lifts: the tx-priority entries signed by
+/// `contracts::GATE_POKE_SIGNER`.
 pub fn gate_oracles_from_priority_json(json: &str) -> Vec<EvmAddress> {
+	priority_call_addresses(json, contracts::GATE_POKE_SIGNER)
+}
+
+/// DIA contracts whose update the node lifts: the tx-priority entries signed by
+/// `contracts::DIA_UPDATE_SIGNER`.
+pub fn dia_contracts_from_priority_json(json: &str) -> Vec<EvmAddress> {
+	priority_call_addresses(json, contracts::DIA_UPDATE_SIGNER)
+}
+
+fn priority_call_addresses(json: &str, signer: EvmAddress) -> Vec<EvmAddress> {
 	#[derive(Deserialize)]
 	struct EvmEntry {
 		call_address: Option<EvmAddress>,
@@ -1484,14 +1371,14 @@ pub fn gate_oracles_from_priority_json(json: &str) -> Vec<EvmAddress> {
 	let entries: Vec<serde_json::Value> = match serde_json::from_str(json) {
 		Ok(entries) => entries,
 		Err(e) => {
-			log::error!(target: LOG_TARGET, "gate_oracles_from_priority_json(): invalid tx-priority JSON, no gated oracle is watched, err: {e}");
+			log::error!(target: LOG_TARGET, "priority_call_addresses(): invalid tx-priority JSON, no gated oracle or DIA contract is watched, err: {e}");
 			return Vec::new();
 		}
 	};
 	entries
 		.iter()
 		.filter_map(|entry| serde_json::from_value::<EvmEntry>(entry.get("transaction_data")?.get("Evm")?.clone()).ok())
-		.filter(|evm| evm.signer == contracts::GATE_POKE_SIGNER)
+		.filter(|evm| evm.signer == signer)
 		.filter_map(|evm| evm.call_address)
 		.collect()
 }
@@ -1510,6 +1397,10 @@ fn evm_call(transaction: &Transaction) -> Option<(EvmAddress, &[u8], U256)> {
 	}
 }
 
+fn is_dia_update_call(input: &[u8]) -> bool {
+	input.starts_with(&Into::<u32>::into(pepl_worker_support::Function::HandleIntentUpdate).to_be_bytes())
+}
+
 fn is_poke_call(input: &[u8], gas_limit: U256) -> bool {
 	input == Into::<u32>::into(pepl_worker_support::Function::Poke).to_be_bytes()
 		&& gas_limit >= U256::from(MIN_POKE_GAS_LIMIT)
@@ -1524,18 +1415,213 @@ pub fn gate_poke_target(transaction: &Transaction, gates: &[EvmAddress]) -> Opti
 }
 
 /// Signer the tx-priority matcher sees for an EVM transaction. A `poke()` with enough gas is
-/// reported as `contracts::GATE_POKE_SIGNER`, so one `(gate, GATE_POKE_SIGNER)` entry lifts a
-/// poke from anyone; every other transaction keeps its real signer.
+/// reported as `contracts::GATE_POKE_SIGNER` and a DIA update as `contracts::DIA_UPDATE_SIGNER`,
+/// so one entry per gate or DIA contract lifts it from anyone; every other transaction keeps its
+/// real signer.
 pub fn priority_signer(transaction: &Transaction, signer: EvmAddress) -> EvmAddress {
 	match evm_call(transaction) {
 		Some((_, input, gas_limit)) if is_poke_call(input, gas_limit) => contracts::GATE_POKE_SIGNER,
+		Some((_, input, _)) if is_dia_update_call(input) => contracts::DIA_UPDATE_SIGNER,
 		_ => signer,
 	}
 }
 
-/// Apply the price a pending `poke()` on `gate` will store to every reserve that reads through it,
-/// then re-decide liquidations as `apply_oracle_updates_and_decide` does. A reserve is scaled by
-/// `price / old gate answer`, which for a reserve that reads the gate directly is `price` itself.
+/// `(symbol, price)` of a DIA `handleIntentUpdate` to one of `dia_contracts`, the price scaled from
+/// the feed's 18 decimals to the oracle's 8, rounding down. Anyone can send it: the caller dry-runs
+/// it before acting on it.
+pub fn dia_update(transaction: &Transaction, dia_contracts: &[EvmAddress]) -> Option<(String, U256)> {
+	use ethabi::ParamType::{Address, Bytes, String as Str, Tuple, Uint};
+
+	let (target, input, _) = evm_call(transaction)?;
+	if !dia_contracts.contains(&target) || !is_dia_update_call(input) {
+		return None;
+	}
+	// (intentType, version, chainId, nonce, expiry, symbol, price, timestamp, source, signature, signer)
+	let update = Tuple(vec![
+		Str,
+		Str,
+		Uint(256),
+		Uint(256),
+		Uint(256),
+		Str,
+		Uint(256),
+		Uint(256),
+		Str,
+		Bytes,
+		Address,
+	]);
+	let fields = ethabi::decode(&[update], input.get(4..)?).ok()?.pop()?.into_tuple()?;
+	let symbol = fields.get(5)?.clone().into_string()?;
+	let price = fields.get(6)?.clone().into_uint()? / U256::exp10(10);
+	(!symbol.is_empty() && !price.is_zero()).then_some((symbol, price))
+}
+
+/// Whether a pending DIA update's own call stores it at `block`, sent by `sender` with its own
+/// calldata and gas limit.
+pub fn dia_update_succeeds<B: Block, RA: RuntimeApiProvider<B>>(
+	api: &RA,
+	block: B::Hash,
+	transaction: &Transaction,
+	sender: EvmAddress,
+) -> bool {
+	let Some((target, input, gas_limit)) = evm_call(transaction) else {
+		return false;
+	};
+	pepl_worker_support::fetch_dry_run_call(api, block, sender, target, input.to_vec(), gas_limit).is_ok_and(|logs| {
+		logs.iter()
+			.any(|log| log.address == target && log.topics.first() == Some(&contracts::DIA_UPDATE_STORED))
+	})
+}
+
+/// Gate whose `description()` equals a DIA update's symbol.
+pub fn gate_for_dia_key(instances: &[MmInstance], key: &str) -> Option<EvmAddress> {
+	instances
+		.iter()
+		.find_map(|inst| inst.cached_gates.descriptions.get(key).copied())
+}
+
+/// Whether the runtime's liquidation pokes the price sources of its collateral and debt itself.
+pub fn runtime_pokes_gates(spec_version: u32) -> bool {
+	spec_version >= GATE_POKE_SPEC_VERSION
+}
+
+/// A price the fast path decides on: the gate that will hold it, and whether only options whose
+/// collateral or debt reads that gate may be submitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatePrice {
+	pub gate: EvmAddress,
+	pub price: U256,
+	pub behind_gate_only: bool,
+}
+
+/// Verified DIA prices seen in the pool, per gate, with the best block they were seen at. A poke
+/// that finds nothing new at the best block copies one of them when both land in the same block.
+#[derive(Default)]
+pub struct PendingDiaPrices(HashMap<EvmAddress, (U256, BlockNumber)>);
+
+impl PendingDiaPrices {
+	/// A verified DIA update for `gate`. Acted on at once only where the runtime's liquidation pokes
+	/// the gate itself, and then only with options that make it poke that gate.
+	pub fn on_dia_update(
+		&mut self,
+		gate: EvmAddress,
+		price: U256,
+		best_number: BlockNumber,
+		spec_version: u32,
+	) -> Option<GatePrice> {
+		self.0.insert(gate, (price, best_number));
+		runtime_pokes_gates(spec_version).then_some(GatePrice {
+			gate,
+			price,
+			behind_gate_only: true,
+		})
+	}
+
+	/// A pending poke on `gate`: the price its dry run stores, else, when the gate has no new round
+	/// yet and the poke has the gas to copy one, a DIA price still pending for it.
+	pub fn on_poke(
+		&self,
+		gate: EvmAddress,
+		dry_run: Result<Option<U256>, pepl_worker_support::types::Error>,
+		gas_limit: U256,
+		best_number: BlockNumber,
+	) -> Option<GatePrice> {
+		let price = match dry_run {
+			Ok(Some(price)) => price,
+			Ok(None) if gas_limit >= U256::from(MIN_COPY_POKE_GAS_LIMIT) => self
+				.0
+				.get(&gate)
+				.filter(|(_, seen_at)| best_number < seen_at.saturating_add(DIA_PRICE_LIFETIME_BLOCKS))
+				.map(|(price, _)| *price)?,
+			_ => return None,
+		};
+		Some(GatePrice {
+			gate,
+			price,
+			behind_gate_only: false,
+		})
+	}
+}
+
+/// The options whose collateral or debt is one of `assets`.
+pub fn options_behind_gate(options: Vec<LiquidationDecision>, assets: &[AssetId]) -> Vec<LiquidationDecision> {
+	options
+		.into_iter()
+		.filter(|d| assets.contains(&d.collateral_asset) || assets.contains(&d.debt_asset))
+		.collect()
+}
+
+/// Per liquidatable borrower of every fresh market cache: its ranked decisions under `gate_price`,
+/// mapped to the market's liquidation path. Borrowers in cooldown are left out.
+pub fn fast_path_candidates(
+	cfg: &LiquidationTaskConfig,
+	instances: &[MmInstance],
+	gate_price: &GatePrice,
+	submit_cooldown: &HashMap<(EvmAddress, EvmAddress), BlockNumber>,
+	best_number: BlockNumber,
+	valid_until: Option<BlockNumber>,
+) -> Vec<(EvmAddress, InstanceKind, Vec<LiquidationDecision>)> {
+	let mut candidates = Vec::new();
+	for inst in instances {
+		let Some(mm_cache) = inst.cached_mm.as_ref() else {
+			continue;
+		};
+		// A market whose per-block scan keeps failing keeps serving its last good snapshot.
+		// Deciding from it submits liquidations sized against long-repaid debt on every oracle
+		// tick — each rejected on chain — so bound how stale a cache may be.
+		let cache_age = inst.cached_at.map(|at| best_number.saturating_sub(at));
+		if cache_age.is_none_or(|age| age > MAX_FAST_PATH_CACHE_AGE_BLOCKS) {
+			log::debug!(target: LOG_TARGET, "{:?} fast_path_candidates(): skipping market — cache is {:?} block(s) old (max {MAX_FAST_PATH_CACHE_AGE_BLOCKS})", inst.log_prefix, cache_age);
+			continue;
+		}
+		let mut mm = mm_cache.clone();
+		let decided = apply_gate_poke_and_decide(
+			cfg,
+			&mut mm,
+			&inst.cached_gates,
+			gate_price.gate,
+			gate_price.price,
+			&inst.cached_borrowers,
+		);
+		let behind_gate: Vec<AssetId> = inst
+			.cached_gates
+			.reserves
+			.iter()
+			.filter(|(_, gate)| **gate == gate_price.gate)
+			.filter_map(|(reserve, _)| mm.reserves.get(reserve).map(|r| r.asset_id))
+			.collect();
+		for options in decided {
+			let options = if gate_price.behind_gate_only {
+				options_behind_gate(options, &behind_gate)
+			} else {
+				options
+			};
+			let mapped: Vec<LiquidationDecision> = options
+				.iter()
+				.filter_map(|d| map_decision_collateral(d, inst.kind, &inst.atoken_map, inst.log_prefix.as_str()))
+				.map(|d| LiquidationDecision { valid_until, ..d })
+				.collect();
+			let Some(user) = mapped.first().map(|d| d.user) else {
+				continue;
+			};
+			// Same cooldown as the scan path — the fast path must not re-submit a decision the
+			// previous block already handed to the pool.
+			if submit_cooldown
+				.get(&(mm.pool, user))
+				.is_some_and(|until| best_number < *until)
+			{
+				continue;
+			}
+			candidates.push((mm.pool, inst.kind, mapped));
+		}
+	}
+	candidates
+}
+
+/// Apply the price `gate` will hold to every reserve that reads through it, then re-decide the
+/// borrowers holding one: one ranked list of decisions per liquidatable borrower. A reserve is
+/// scaled by `price / old gate answer`, which for a reserve that reads the gate directly is `price`
+/// itself.
 pub fn apply_gate_poke_and_decide(
 	cfg: &LiquidationTaskConfig,
 	money_market: &mut MoneyMarket,
@@ -1564,80 +1650,6 @@ fn scale_price(v: U256, num: U256, den: U256) -> U256 {
 		return v;
 	}
 	TryInto::<U256>::try_into(v.full_mul(num) / ethabi::ethereum_types::U512::from(den)).unwrap_or(v)
-}
-
-/// Apply pending DIA price updates to a *fresh* money market, then re-decide liquidations for the
-/// borrowers holding any repriced reserve — the same-block oracle fast-path. One ranked list of
-/// decisions per liquidatable borrower (see `decide_liquidation_options`).
-///
-/// Both directly-quoted reserves (symbol == base) and derived reserves (symbol *contains* base —
-/// e.g. `gDOT`/`vDOT` for a `DOT` update) are repriced. A derived reserve is scaled by the ratio
-/// `new_base / old_base`: the LST/strategy exchange rate is unchanged by a USD-price move, so
-/// scaling its current price tracks the underlying correctly.
-///
-/// `base_prices` (lowercased symbol → old price, collected across every watched market) supplies
-/// the ratio denominator when this market lists no reserve named exactly `base` — the gigahdx
-/// market holds stHDX but no plain HDX, and without it every HDX update was a no-op there.
-pub fn apply_oracle_updates_and_decide(
-	cfg: &LiquidationTaskConfig,
-	money_market: &mut MoneyMarket,
-	updates: &[(String, U256)],
-	borrowers: &[Borrower],
-	base_prices: &HashMap<String, U256>,
-	gates: &GateMap,
-) -> Vec<Vec<LiquidationDecision>> {
-	// Per repriced reserve: (idx, old_price, new_price). Both the reserve price AND each borrower's
-	// base-currency amounts must be scaled — the borrower stores collateral/debt already converted
-	// to base at fetch time, so changing the reserve price alone would NOT move the health factor.
-	let mut affected: Vec<(usize, U256, U256)> = Vec::new();
-
-	for (base, new_price) in updates {
-		// Old price of the directly-quoted reserve (symbol == base) — the ratio denominator.
-		// Falls back to the cross-market price so a market holding only derivatives still reprices.
-		let old_base_price = money_market
-			.reserves
-			.values()
-			.find(|r| r.symbol.to_ascii_lowercase() == *base)
-			.map(|r| r.price)
-			.or_else(|| base_prices.get(base).copied());
-
-		// Collect (address, old_price, new_price) first to avoid a mutable borrow while iterating.
-		let mut repriced: Vec<(EvmAddress, U256, U256)> = Vec::new();
-		for r in money_market.reserves.values() {
-			// Its price only moves when the gate is poked.
-			if gates.reserves.contains_key(&r.address) {
-				continue;
-			}
-			let sym = r.symbol.to_ascii_lowercase();
-			if !sym.contains(base.as_str()) {
-				continue;
-			}
-			if sym == *base {
-				repriced.push((r.address, r.price, *new_price)); // direct
-			} else if let Some(old_base) = old_base_price {
-				// derived: new = current * new_base / old_base (LST/strategy exchange rate is
-				// unchanged by a USD-price move, so scaling the current derived price is correct).
-				repriced.push((r.address, r.price, scale_price(r.price, *new_price, old_base)));
-			}
-		}
-
-		for (addr, old, np) in repriced {
-			if money_market.update_price(addr, np).is_ok() {
-				if let Some(r) = money_market.reserves.get(&addr) {
-					// A batch can touch one reserve twice (e.g. `DOT/USD` scales gDOT by substring,
-					// then `GDOT/USD` sets it directly). Borrower amounts are rescaled by
-					// `new/old`, so that ratio must span the ORIGINAL price to the FINAL one —
-					// keeping the first pair would rescale by a ratio the market no longer holds.
-					match affected.iter_mut().find(|(i, _, _)| *i == r.idx) {
-						Some(entry) => entry.2 = np,
-						None => affected.push((r.idx, old, np)),
-					}
-				}
-			}
-		}
-	}
-
-	decide_for_repriced(cfg, money_market, &affected, borrowers)
 }
 
 /// Re-decide liquidations for the borrowers holding a repriced reserve. `affected` is
@@ -1791,6 +1803,7 @@ where
 	// dedup and `tx_waitlist`, and keeps the oracle fast path from doubling a liquidation the scan
 	// of the same block already submitted.
 	let mut submit_cooldown: HashMap<(EvmAddress, EvmAddress), BlockNumber> = HashMap::new();
+	let mut dia_prices = PendingDiaPrices::default();
 	// Liquidity snapshot of the last block that needed one, reused by the oracle fast path under
 	// the same staleness bound as the money-market cache.
 	let mut cached_liquidity: Option<(BlockNumber, routing::LiquidityState)> = None;
@@ -2121,7 +2134,7 @@ where
 					  }
 					  inst.atoken_map = map;
 				  }
-				  let gates = hydration.fetch_gate_map(&api, b.hash, &mm, &task.cfg.gate_oracles);
+				  let gates = hydration.fetch_gate_map(&api, b.hash, &mm, &task.cfg.gate_oracles, &inst.cached_gates.descriptions);
 				  ctxs.push(Some(ScanCtx {
 					  mm,
 					  gates,
@@ -2415,94 +2428,51 @@ where
 		  }
 		  },
 
-		  // Same-block oracle fast-path: a pending DIA price-update tx or gate poke in the mempool lets
-		  // us react to a price move in the same block it lands, ahead of the next per-block scan. The
-		  // tx-priority ladder (oracle update > liquidation > user txs) orders the liquidation right
-		  // after the oracle update on-chain.
+		  // Same-block oracle fast-path: a pending DIA update or gate poke in the mempool lets us react
+		  // to a price move in the same block it lands, ahead of the next per-block scan. The
+		  // tx-priority ladder (DIA update > poke > liquidation > user txs) orders the liquidation
+		  // right after them on-chain.
 		  Some(tx_hash) = tx_stream.next() => {
 		  let Some(pool_tx) = task.transaction_pool.ready_transaction(&tx_hash) else { continue };
 		  let encoded = pool_tx.data().encode();
 		  let Ok(xt) = hydradx_runtime::HydraUncheckedExtrinsic::decode(&mut &encoded[..]) else { continue };
+		  let RuntimeCall::Ethereum(pallet_ethereum::Call::transact { transaction }) = &xt.0.function else { continue };
 		  let info = client.info();
 		  let best = info.best_hash;
 		  let best_number: BlockNumber = info.best_number.saturated_into();
-		  // A pending tx is either a DIA update (`updates`) or a gate poke (`poke`: gate, new price).
-		  let (updates, poke) = if let Some(oracle_tx) = is_oracle_update_tx(
-			  &xt.0,
-			  task.cfg.oracle_signer.clone(),
-			  task.cfg.oracle_update_call.clone(),
-			  task.cfg.log_prefix.as_str(),
-		  ) {
-			  let updates = parse_oracle_price_updates(&oracle_tx);
-			  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path saw a DIA update tx, parsed {} price update(s): {:?}", task.cfg.log_prefix, updates.len(), updates);
-			  if updates.is_empty() {
-				  continue;
-			  }
-			  (updates, None)
-		  } else {
-			  let RuntimeCall::Ethereum(pallet_ethereum::Call::transact { transaction }) = &xt.0.function else { continue };
-			  let Some((gate, gas_limit)) = gate_poke_target(transaction, &task.cfg.gate_oracles) else { continue };
+		  // The runtime API handle is not `Send`: it must not live across the submission awaits below.
+		  let gate_price = {
 			  let runtime_api = client.runtime_api();
 			  let api = pepl_worker_support::types::ApiProvider::<&CL::Api>(runtime_api.deref());
-			  let dry_run = pepl_worker_support::fetch_poke_price(&api, best, task.cfg.api_caller, gate, gas_limit);
-			  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path saw a poke on gate {gate:?} with gas limit {gas_limit}, dry run: {dry_run:?}", task.cfg.log_prefix);
-			  let Ok(Some(price)) = dry_run else { continue };
-			  (Vec::new(), Some((gate, price)))
-		  };
-
-		  // Reuse each instance's cached money market + borrowers from its last per-block scan —
-		  // no runtime API call beyond a poke's `poke()` dry run, so we decide + submit fast enough to beat
-		  // the block that includes the oracle tx. One DIA update can move several markets, so
-		  // every cached instance is repriced; instances not yet scanned are skipped. GigaHdx
-		  // decisions are re-mapped to the aToken collateral (fail-closed).
-		  let valid_until = liquidation_valid_until(spec_version_at(best), best_number);
-		  // A market whose per-block scan keeps failing keeps serving its last good snapshot.
-		  // Deciding from it submits liquidations sized against long-repaid debt on every oracle
-		  // tick — each rejected on chain — so bound how stale a cache may be, both as a decision
-		  // source and as a price source below. The scan failure is already logged per block.
-		  let cache_age = |inst: &MmInstance| inst.cached_at.map(|at| best_number.saturating_sub(at));
-		  let is_fresh = |inst: &MmInstance| cache_age(inst).is_some_and(|age| age <= MAX_FAST_PATH_CACHE_AGE_BLOCKS);
-		  // The ratio denominator for a derived reserve (stHDX, gDOT) is the base asset's OLD
-		  // price, which may only exist on a DIFFERENT market — the gigahdx market lists stHDX but
-		  // no plain HDX. Collect it across every fresh market BEFORE any of them is repriced.
-		  let mut base_prices: HashMap<String, U256> = HashMap::new();
-		  for inst in instances.iter().filter(|inst| is_fresh(inst)) {
-			  let Some(mm) = inst.cached_mm.as_ref() else { continue };
-			  for r in mm.reserves.values() {
-				  base_prices.entry(r.symbol.to_ascii_lowercase()).or_insert(r.price);
-			  }
-		  }
-		  // Per borrower: (pool, kind, ranked decisions).
-		  let mut candidates: Vec<(EvmAddress, InstanceKind, Vec<LiquidationDecision>)> = Vec::new();
-		  for inst in &instances {
-			  let Some(mm_cache) = inst.cached_mm.as_ref() else { continue };
-			  if !is_fresh(inst) {
-				  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path skipping market — cache is {:?} block(s) old (max {MAX_FAST_PATH_CACHE_AGE_BLOCKS})", inst.log_prefix, cache_age(inst));
-				  continue;
-			  }
-			  let mut mm = mm_cache.clone();
-			  let decided = match poke {
-				  Some((gate, price)) => apply_gate_poke_and_decide(&task.cfg, &mut mm, &inst.cached_gates, gate, price, &inst.cached_borrowers),
-				  None => apply_oracle_updates_and_decide(&task.cfg, &mut mm, &updates, &inst.cached_borrowers, &base_prices, &inst.cached_gates),
-			  };
-			  for options in decided {
-				  let mapped: Vec<LiquidationDecision> = options
-					  .iter()
-					  .filter_map(|d| map_decision_collateral(d, inst.kind, &inst.atoken_map, inst.log_prefix.as_str()))
-					  .map(|d| LiquidationDecision { valid_until, ..d })
-					  .collect();
-				  let Some(user) = mapped.first().map(|d| d.user) else { continue };
-				  // Same cooldown as the scan path — the fast path must not re-submit a
-				  // decision the previous block already handed to the pool.
-				  if submit_cooldown
-					  .get(&(mm.pool, user))
-					  .is_some_and(|until| best_number < *until)
-				  {
+			  if let Some((key, price)) = dia_update(transaction, &task.cfg.oracle_update_call) {
+				  let Some(gate) = gate_for_dia_key(&instances, &key) else {
+					  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path saw a DIA update for {key:?}, no gate reads it", task.cfg.log_prefix);
+					  continue;
+				  };
+				  let Some(Ok(sender)) = xt.0.function.check_self_contained() else { continue };
+				  if !dia_update_succeeds(&api, best, transaction, sender) {
+					  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path ignores a DIA update for {key:?} from {sender:?}, its dry run does not store it", task.cfg.log_prefix);
 					  continue;
 				  }
-				  candidates.push((mm.pool, inst.kind, mapped));
+				  let gate_price = dia_prices.on_dia_update(gate, price, best_number, spec_version_at(best));
+				  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path saw a DIA update for {key:?} at {price} on gate {gate:?}, acting now: {}", task.cfg.log_prefix, gate_price.is_some());
+				  let Some(gate_price) = gate_price else { continue };
+				  gate_price
+			  } else if let Some((gate, gas_limit)) = gate_poke_target(transaction, &task.cfg.gate_oracles) {
+				  let dry_run = pepl_worker_support::fetch_poke_price(&api, best, task.cfg.api_caller, gate, gas_limit);
+				  log::debug!(target: LOG_TARGET, "{:?} run(): oracle fast-path saw a poke on gate {gate:?} with gas limit {gas_limit}, dry run: {dry_run:?}", task.cfg.log_prefix);
+				  let Some(gate_price) = dia_prices.on_poke(gate, dry_run, gas_limit, best_number) else { continue };
+				  gate_price
+			  } else {
+				  continue;
 			  }
-		  }
+		  };
+
+		  // Decided from each instance's cached money market and borrowers, so no runtime API call
+		  // beyond the dry run above stands between the pending tx and the submission. GigaHdx
+		  // decisions are re-mapped to the aToken collateral (fail-closed).
+		  let valid_until = liquidation_valid_until(spec_version_at(best), best_number);
+		  let candidates = fast_path_candidates(&task.cfg, &instances, &gate_price, &submit_cooldown, best_number, valid_until);
 
 		  // Routed off the last scan's snapshot when it is fresh; otherwise fetched now, and only
 		  // because a candidate exists. No dry run on this path: it runs against `best`, before the

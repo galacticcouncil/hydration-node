@@ -63,6 +63,10 @@ pub enum Function {
 	GetSourceOfAsset = "getSourceOfAsset(address)",
 	XToUsdOracle = "XToUsdOracle()",
 	LatestAnswer = "latestAnswer()",
+	Description = "description()",
+	HandleIntentUpdate =
+		"handleIntentUpdate((string,string,uint256,uint256,uint256,string,uint256,uint256,string,bytes,address))",
+	StaleSourceRound = "StaleSourceRound(uint256,uint256)",
 }
 
 /// The `int256` price `poke()` returns, `None` unless it is positive.
@@ -74,8 +78,9 @@ pub fn decode_poke_price(data: &[u8]) -> Option<U256> {
 	(!price.is_zero() && !price.bit(255)).then_some(price)
 }
 
-/// Dry-runs `poke()` on `gate` at `block` with a pending poke's own `gas_limit` and returns the
-/// price it stores. The EVM call is charged the same intrinsic gas as the real transaction.
+/// Dry-runs `poke()` on `gate` at `block` with a pending poke's own `gas_limit`: the price it
+/// stores, or `None` when the gate has no new round to copy. The EVM call is charged the same
+/// intrinsic gas as the real transaction.
 pub fn fetch_poke_price<B: Block, RA: RuntimeApiProvider<B>>(
 	api: &RA,
 	block: B::Hash,
@@ -85,12 +90,32 @@ pub fn fetch_poke_price<B: Block, RA: RuntimeApiProvider<B>>(
 ) -> Result<Option<U256>, Error> {
 	let data = Into::<u32>::into(Function::Poke).to_be_bytes().to_vec();
 	let res = api.call(block, caller, gate, data, gas_limit)?;
+	let no_new_round = Into::<u32>::into(Function::StaleSourceRound).to_be_bytes();
 
-	if res.exit_reason != Succeed(Returned) {
-		return Err(RuntimeApiErr::EvmExitReason(res.exit_reason).into());
+	match res.exit_reason {
+		Succeed(Returned) => decode_poke_price(&res.value)
+			.map(Some)
+			.ok_or(Error::TypeDecode("poke price")),
+		ExitReason::Revert(_) if res.value.starts_with(&no_new_round) => Ok(None),
+		reason => Err(RuntimeApiErr::EvmExitReason(reason).into()),
 	}
+}
 
-	Ok(decode_poke_price(&res.value))
+/// Dry-runs a pending transaction's call at `block` with its own sender, calldata and gas limit and
+/// returns the logs it emits.
+pub fn fetch_dry_run_call<B: Block, RA: RuntimeApiProvider<B>>(
+	api: &RA,
+	block: B::Hash,
+	from: EvmAddress,
+	to: EvmAddress,
+	data: Vec<u8>,
+	gas_limit: U256,
+) -> Result<Vec<fp_evm::Log>, Error> {
+	let res = api.call(block, from, to, data, gas_limit)?;
+	match res.exit_reason {
+		ExitReason::Succeed(_) => Ok(res.logs),
+		reason => Err(RuntimeApiErr::EvmExitReason(reason).into()),
+	}
 }
 
 /// Resolves a pool's `PoolAddressesProvider` (Aave v3 pools expose it as a public
@@ -320,6 +345,7 @@ impl Hydration {
 		block: B::Hash,
 		mm: &MoneyMarket,
 		gates: &[EvmAddress],
+		known_descriptions: &HashMap<String, EvmAddress>,
 	) -> GateMap {
 		let mut map = GateMap::default();
 		if gates.is_empty() {
@@ -359,6 +385,19 @@ impl Hydration {
 				}
 				Err(e) => {
 					log::error!(target: LOG_TARGET, "{:?}: fetch_gate_map(): failed to fetch gate's latest answer, its pokes are ignored, gate: {:?}, err: {:?}", self.log_prefix, gate, e);
+				}
+			}
+			// Fixed at deployment, so read once per gate.
+			if let Some((description, _)) = known_descriptions.iter().find(|(_, known)| **known == gate) {
+				map.descriptions.insert(description.clone(), gate);
+				continue;
+			}
+			match self.fetch_string(api, block, gate, Function::Description) {
+				Ok(description) => {
+					map.descriptions.insert(description, gate);
+				}
+				Err(e) => {
+					log::error!(target: LOG_TARGET, "{:?}: fetch_gate_map(): failed to fetch gate's description, DIA updates do not reach it, gate: {:?}, err: {:?}", self.log_prefix, gate, e);
 				}
 			}
 		}
@@ -811,10 +850,20 @@ impl Hydration {
 		block: B::Hash,
 		asset: EvmAddress,
 	) -> Result<Symbol, Error> {
-		let data = Into::<u32>::into(Function::Symbol).to_be_bytes().to_vec();
+		self.fetch_string(api, block, asset, Function::Symbol)
+	}
+
+	fn fetch_string<B: Block, RA: RuntimeApiProvider<B>>(
+		&self,
+		api: &RA,
+		block: B::Hash,
+		contract: EvmAddress,
+		function: Function,
+	) -> Result<String, Error> {
+		let data = Into::<u32>::into(function).to_be_bytes().to_vec();
 		let gas_limit = U256::from(500_000);
 
-		let res = api.call(block, self.caller, asset, data, gas_limit)?;
+		let res = api.call(block, self.caller, contract, data, gas_limit)?;
 
 		if res.exit_reason != Succeed(Returned) {
 			return Err(RuntimeApiErr::EvmExitReason(res.exit_reason).into());
@@ -825,7 +874,7 @@ impl Hydration {
 		decoded[0]
 			.clone()
 			.into_string()
-			.ok_or(Error::TypeDecode("symbol into string"))
+			.ok_or(Error::TypeDecode("result into string"))
 	}
 }
 

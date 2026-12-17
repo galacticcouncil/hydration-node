@@ -400,6 +400,8 @@ pub struct GateMap {
 	pub reserves: HashMap<EvmAddress, EvmAddress>,
 	/// gate → `latestAnswer()`, the denominator a poke's new price is scaled against
 	pub answers: HashMap<EvmAddress, U256>,
+	/// `description()` → gate; a DIA update's symbol names its gate
+	pub descriptions: HashMap<String, EvmAddress>,
 }
 
 /// Captures the state of the money market related to liquidations.
