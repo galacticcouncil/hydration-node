@@ -525,7 +525,7 @@ fn liquidate_should_refund_unused_gas_when_liquidation_succeeds() {
 
 		// Assert
 		let refunded = declared.saturating_sub(post_info.actual_weight.expect("actual weight is reported"));
-		assert_eq!(refunded, Weight::from_parts(88_413_968_000, 0));
+		assert_eq!(refunded, Weight::from_parts(98_852_118_000, 0));
 	});
 }
 
@@ -551,10 +551,10 @@ fn liquidations_per_block(collateral_asset: AssetId, debt_asset: AssetId) -> u64
 }
 
 #[test]
-fn liquidation_should_fit_seven_times_in_block_when_debt_is_not_hollar() {
+fn liquidation_should_fit_six_times_in_block_when_debt_is_not_hollar() {
 	TestNet::reset();
 	Hydra::execute_with(|| {
-		assert_eq!(liquidations_per_block(WETH, DOT), 7);
+		assert_eq!(liquidations_per_block(WETH, DOT), 6);
 	});
 }
 

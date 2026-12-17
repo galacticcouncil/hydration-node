@@ -89,8 +89,8 @@ pub type Balance = u128;
 pub type AssetId = u32;
 pub type Priority = u64;
 
-//NOTE: `u64::max - 1` is set in /node/src/tx_priority.json oracles' updates.
-//We don't want to frontrun oracle updates so these should be kept in sync.
+//NOTE: /node/src/tx_priority.json lifts DIA updates to `u64::MAX` and gate pokes to `u64::MAX - 1`.
+//Liquidations must run after both, so keep this below them.
 pub const MAX_UNSIGNED_LIQUIDATION_PRIORITY: Priority = u64::MAX - 2;
 // Blocks an unsigned liquidation may name as its last valid one, counted from the next block. Keeps
 // the expiry a property of the chain instead of trusting the node to pick a near block. Well above
@@ -113,6 +113,11 @@ pub enum Function {
 	FlashLoan = "flashLoan(address,address,uint256,bytes)",
 	Borrow = "borrow(address,uint256,uint256,uint16,address)",
 	Repay = "repay(address,uint256,uint256,address)",
+	AddressesProvider = "ADDRESSES_PROVIDER()",
+	GetPriceOracle = "getPriceOracle()",
+	GetSourceOfAsset = "getSourceOfAsset(address)",
+	Poke = "poke()",
+	XToUsdOracle = "XToUsdOracle()",
 }
 
 #[frame_support::pallet]
@@ -147,6 +152,10 @@ pub mod pallet {
 		/// The gas limit for the execution of the liquidation call.
 		#[pallet::constant]
 		type GasLimit: Get<u64>;
+
+		/// Gas for poking the price sources of a liquidation's collateral and debt before it runs.
+		#[pallet::constant]
+		type PokeGasLimit: Get<u64>;
 
 		/// Account who receives the profit.
 		#[pallet::constant]
@@ -340,6 +349,8 @@ pub mod pallet {
 		/// Performs a flash loan to get funds to pay for the debt.
 		/// Received collateral is swapped and the profit is transferred to `FeeReceiver`.
 		/// Omnipool hops of the collateral sale pay only the base asset and protocol fees and no slip fee.
+		/// The price sources of `collateral_asset` and `debt_asset` are poked first, so a gated oracle
+		/// holds the latest round its source published; a poke that reverts is ignored.
 		///
 		/// Permissionless and caller-supplied `route` are intentional. This call exists
 		/// only to keep the money market solvent: the goal is that the position is
@@ -373,7 +384,7 @@ pub mod pallet {
 			route: Route<AssetId>,
 		) -> DispatchResultWithPostInfo {
 			let declared = Self::liquidation_weight(collateral_asset, debt_asset, user, &route);
-			Self::with_weight_refund(declared, Self::evm_gas_budgets(collateral_asset, debt_asset), || {
+			Self::with_weight_refund(declared, collateral_asset, debt_asset, || {
 				Self::do_liquidate(collateral_asset, debt_asset, user, debt_to_cover, route)
 			})
 		}
@@ -398,6 +409,7 @@ pub mod pallet {
 		/// This lets a multi-money-market worker state which market a decision was made
 		/// against and guarantees the liquidation can never execute against a different one.
 		/// Omnipool hops of the collateral sale pay only the base asset and protocol fees and no slip fee.
+		/// Pokes the price sources of `collateral_asset` and `debt_asset` first, as `liquidate` does.
 		///
 		/// Unlike `liquidate`, this call is not publicly dispatchable: the origin must be
 		/// none, and `ValidateUnsigned` rejects externally received transactions, so only
@@ -443,6 +455,7 @@ pub mod pallet {
 		/// in the transaction pool and at inclusion, so a liquidation decided on an old state can
 		/// never be executed later. Supersedes `liquidate_with_pool`, which never expires.
 		/// Omnipool hops of the collateral sale pay only the base asset and protocol fees and no slip fee.
+		/// Pokes the price sources of `collateral_asset` and `debt_asset` first, as `liquidate` does.
 		///
 		/// Parameters:
 		/// - `origin`: Must be none (unsigned transaction).
@@ -495,8 +508,34 @@ impl<T: Config> Pallet<T> {
 		}
 	}
 
+	/// Gas for the pokes ahead of a liquidation. None in the gigahdx branch: its market has no gated
+	/// price source.
+	fn poke_gas_limit(collateral_asset: AssetId) -> u64 {
+		if collateral_asset == T::GigaHdx::gigahdx_asset_id() {
+			0
+		} else {
+			T::PokeGasLimit::get()
+		}
+	}
+
+	/// Gas a liquidation may spend in the EVM: its `GasLimit` budgets and its pokes.
+	fn evm_gas_limit(collateral_asset: AssetId, debt_asset: AssetId) -> u64 {
+		T::GasLimit::get()
+			.saturating_mul(Self::evm_gas_budgets(collateral_asset, debt_asset))
+			.saturating_add(Self::poke_gas_limit(collateral_asset))
+	}
+
+	fn evm_gas_weight(collateral_asset: AssetId, debt_asset: AssetId) -> Weight {
+		let budgets = T::GasWeightMapping::gas_to_weight(T::GasLimit::get(), true)
+			.saturating_mul(Self::evm_gas_budgets(collateral_asset, debt_asset));
+		match Self::poke_gas_limit(collateral_asset) {
+			0 => budgets,
+			pokes => budgets.saturating_add(T::GasWeightMapping::gas_to_weight(pokes, true)),
+		}
+	}
+
 	/// Declared weight of a liquidation: the `liquidate()` benchmark, the substrate work of its
-	/// branch (gigahdx seize and vote clearance, or the router sell) and its EVM gas budgets.
+	/// branch (gigahdx seize and vote clearance, or the router sell) and its EVM gas.
 	pub fn liquidation_weight(
 		collateral_asset: AssetId,
 		debt_asset: AssetId,
@@ -510,10 +549,7 @@ impl<T: Config> Pallet<T> {
 		};
 		<T as Config>::WeightInfo::liquidate()
 			.saturating_add(branch_weight)
-			.saturating_add(Self::evm_gas_weight(Self::evm_gas_budgets(
-				collateral_asset,
-				debt_asset,
-			)))
+			.saturating_add(Self::evm_gas_weight(collateral_asset, debt_asset))
 	}
 
 	/// `liquidation_weight` plus the read of the pool the liquidation is checked against.
@@ -526,25 +562,22 @@ impl<T: Config> Pallet<T> {
 		Self::liquidation_weight(collateral_asset, debt_asset, user, route).saturating_add(T::DbWeight::get().reads(1))
 	}
 
-	fn evm_gas_weight(budgets: u64) -> Weight {
-		T::GasWeightMapping::gas_to_weight(T::GasLimit::get(), true).saturating_mul(budgets)
-	}
-
 	/// Runs `liquidation` and reports the weight it used: ref time less the EVM gas left unspent,
 	/// proof size as measured by the block's proof recorder. Applies to failed liquidations too.
 	fn with_weight_refund(
 		declared: Weight,
-		gas_budgets: u64,
+		collateral_asset: AssetId,
+		debt_asset: AssetId,
 		liquidation: impl FnOnce() -> DispatchResult,
 	) -> DispatchResultWithPostInfo {
 		let proof_before = T::RecordedProofSize::get();
 		let mut gas_used = 0u64;
 		let result = evm_gas_used::using(&mut gas_used, liquidation);
 
-		let unused_gas = T::GasLimit::get().saturating_mul(gas_budgets).saturating_sub(gas_used);
+		let unused_gas = Self::evm_gas_limit(collateral_asset, debt_asset).saturating_sub(gas_used);
 		let unused_ref_time = T::GasWeightMapping::gas_to_weight(unused_gas, true)
 			.ref_time()
-			.min(Self::evm_gas_weight(gas_budgets).ref_time());
+			.min(Self::evm_gas_weight(collateral_asset, debt_asset).ref_time());
 		let mut actual_weight = declared.saturating_sub(Weight::from_parts(unused_ref_time, 0));
 		// Gas says nothing about proof size here: the executor runs without proof metering.
 		if let (Some(before), Some(after)) = (proof_before, T::RecordedProofSize::get()) {
@@ -574,6 +607,60 @@ impl<T: Config> Pallet<T> {
 		result
 	}
 
+	/// Pokes the price source of each asset, or the gated oracle behind it when the source is an
+	/// adapter, so the liquidation reads the round the source already published. The pool's own
+	/// price oracle names the sources: no address comes from the transaction. Every failure is
+	/// ignored, as nothing new to copy is the common case.
+	fn poke_price_sources(collateral_asset: AssetId, debt_asset: AssetId)
+	where
+		T::AccountId: AsRef<[u8; 32]>,
+	{
+		let caller = T::EvmAccounts::evm_address(&Self::account_id());
+		let mut gas_left = T::PokeGasLimit::get();
+		let mut call = |contract: EvmAddress, data: Vec<u8>| -> Option<Vec<u8>> {
+			if gas_left == 0 {
+				return None;
+			}
+			let result = T::Evm::call(CallContext::new_call(contract, caller), data, U256::zero(), gas_left);
+			// A call that never reached the EVM reports no gas. Its cost is unknown: count what is left.
+			let used = match u64::try_from(result.gas_used) {
+				Ok(0) | Err(_) => gas_left,
+				Ok(used) => used.min(gas_left),
+			};
+			gas_left = gas_left.saturating_sub(used);
+			evm_gas_used::with(|total| *total = total.saturating_add(used));
+			matches!(result.exit_reason, ExitReason::Succeed(_)).then_some(result.value)
+		};
+		let address = |word: Vec<u8>| word.get(12..32).map(EvmAddress::from_slice);
+		let selector = |function: Function| EvmDataWriter::new_with_selector(function).build();
+
+		let Some(provider) = call(Self::borrowing_contract(), selector(Function::AddressesProvider)).and_then(address)
+		else {
+			return;
+		};
+		let Some(oracle) = call(provider, selector(Function::GetPriceOracle)).and_then(address) else {
+			return;
+		};
+
+		let mut assets = vec![collateral_asset];
+		if debt_asset != collateral_asset {
+			assets.push(debt_asset);
+		}
+		for asset in assets {
+			let lookup = EvmDataWriter::new_with_selector(Function::GetSourceOfAsset)
+				.write(T::Erc20Mapping::asset_address(asset))
+				.build();
+			let Some(source) = call(oracle, lookup).and_then(address) else {
+				continue;
+			};
+			if call(source, selector(Function::Poke)).is_none() {
+				if let Some(gate) = call(source, selector(Function::XToUsdOracle)).and_then(address) {
+					call(gate, selector(Function::Poke));
+				}
+			}
+		}
+	}
+
 	/// Shared body of `liquidate_with_pool` and `submit_liquidation`.
 	fn do_unsigned_liquidation(
 		origin: OriginFor<T>,
@@ -588,7 +675,7 @@ impl<T: Config> Pallet<T> {
 		T::AccountId: AsRef<[u8; 32]> + IsType<AccountId32>,
 	{
 		let declared = Self::unsigned_liquidation_weight(collateral_asset, debt_asset, user, &route);
-		Self::with_weight_refund(declared, Self::evm_gas_budgets(collateral_asset, debt_asset), || {
+		Self::with_weight_refund(declared, collateral_asset, debt_asset, || {
 			ensure_none(origin)?;
 
 			let expected = if collateral_asset == T::GigaHdx::gigahdx_asset_id() {
@@ -634,6 +721,8 @@ impl<T: Config> Pallet<T> {
 			let _ = route;
 			return Self::liquidate_gigahdx(debt_asset, user, debt_to_cover);
 		}
+
+		Self::poke_price_sources(collateral_asset, debt_asset);
 
 		if debt_asset == T::HollarId::get() {
 			let (flash_minter, loan_receiver) = T::FlashMinter::get().ok_or(Error::<T>::FlashMinterNotSet)?;
