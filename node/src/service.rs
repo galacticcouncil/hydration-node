@@ -426,14 +426,25 @@ async fn start_node_impl(
 		}
 	}
 
-	// The guard only matters where blocks are authored.
-	let cerebro_guard = (validator && cerebro_guard_config.mode != cerebro_guard::GuardMode::Off).then(|| {
-		Arc::new(cerebro_guard::Shared::new(
-			cerebro_guard_config,
-			Some(&base_path_for_pepl),
-			prometheus_registry.as_ref(),
-		))
-	});
+	// The guard only matters where blocks are authored; anywhere else it can only watch.
+	let monitor = !validator && cerebro_guard_config.monitor;
+	let cerebro_guard_config = cerebro_guard::GuardConfig {
+		monitor,
+		mode: if monitor {
+			cerebro_guard::GuardMode::Shadow
+		} else {
+			cerebro_guard_config.mode
+		},
+		..cerebro_guard_config
+	};
+	let cerebro_guard =
+		((validator || monitor) && cerebro_guard_config.mode != cerebro_guard::GuardMode::Off).then(|| {
+			Arc::new(cerebro_guard::Shared::new(
+				cerebro_guard_config,
+				Some(&base_path_for_pepl),
+				prometheus_registry.as_ref(),
+			))
+		});
 	if let Some(shared) = &cerebro_guard {
 		task_manager.spawn_handle().spawn_blocking(
 			"cerebro-guard-maintenance",

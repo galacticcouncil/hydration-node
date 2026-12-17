@@ -4,6 +4,7 @@
 
 use cerebro_core::accounts::ProtocolAccounts;
 use cerebro_core::AssetId;
+use cerebro_hydration::mm::{self, Market};
 use cerebro_hydration::{accounts, balance, Transport};
 use sp_core::{H160, H256};
 use std::collections::{BTreeMap, HashMap};
@@ -14,6 +15,8 @@ pub struct Caches {
 	pub protocol: ProtocolAccounts,
 	pub contracts: HashMap<H160, AssetId>,
 	pub atoken_of: BTreeMap<AssetId, AssetId>,
+	/// `None` when the money market could not be read: the lending rules then don't run.
+	pub market: Option<Market>,
 	pub loaded_at: u32,
 }
 
@@ -21,10 +24,14 @@ pub fn load<T: Transport>(t: &T, at: H256, number: u32) -> Result<Caches, String
 	let protocol = accounts::fetch(t, at)?;
 	let contracts = balance::build_contract_map(t, at);
 	let atoken_of = balance::build_underlying_to_atoken(t, &contracts, at);
+	let market = mm::load(t, &contracts, at)
+		.map_err(|e| log::warn!(target: super::LOG_TARGET, "lending rules are off: {e}"))
+		.ok();
 	Ok(Caches {
 		protocol,
 		contracts,
 		atoken_of,
+		market,
 		loaded_at: number,
 	})
 }
@@ -64,6 +71,7 @@ mod tests {
 			protocol: ProtocolAccounts::default(),
 			contracts: HashMap::new(),
 			atoken_of: BTreeMap::new(),
+			market: None,
 			loaded_at,
 		}
 	}

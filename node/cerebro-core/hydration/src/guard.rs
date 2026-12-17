@@ -233,16 +233,22 @@ fn decode_gap(delta: &StateDelta) -> bool {
 	!delta.undecodable.is_empty() || !delta.unbalanced_assets().is_empty()
 }
 
-/// Whether the extrinsic needs judging: it moved pool funds, or its signer ended up with more of
-/// some non-native asset. Everything else is committed straight away.
+/// Whether the extrinsic needs judging: it moved pool funds, a pallet account ended up with less,
+/// or its signer ended up with more of some non-native asset. Everything else is committed
+/// straight away.
 pub fn is_candidate(c: &Candidate) -> bool {
 	let f = &c.flows;
 	f.touched_pool
 		|| c.delta.as_ref().is_some_and(decode_gap)
-		|| f.signer
-			.as_ref()
-			.and_then(|s| f.deltas.get(s))
-			.is_some_and(|d| d.iter().any(|(&a, &v)| a != NATIVE_ASSET && v > 0))
+		|| c.delta.as_ref().is_some_and(|d| {
+			d.balances
+				.iter()
+				.any(|((who, _), (pre, post))| post < pre && ProtocolAccounts::is_pallet_account(who))
+		}) || f
+		.signer
+		.as_ref()
+		.and_then(|s| f.deltas.get(s))
+		.is_some_and(|d| d.iter().any(|(&a, &v)| a != NATIVE_ASSET && v > 0))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -518,6 +524,17 @@ pub struct PoolOutcome {
 	pub block_loss: Usd6,
 }
 
+/// What pallet-owned accounts paid out in the candidate beyond what they got back. Pools are left
+/// to the leak rule and reward claims are left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outflow {
+	pub gain: Usd6,
+	/// What the pallet accounts got back in other assets.
+	pub stake: Usd6,
+	/// The account the candidate left best off.
+	pub to: Option<AccountId>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Judgement {
 	pub verdict: Verdict,
@@ -536,6 +553,7 @@ pub struct Judgement {
 	pub prices: Vec<(AssetId, PriceOrigin)>,
 	/// Assets with a positive signer delta.
 	pub gained: Vec<AssetId>,
+	pub outflow: Option<Outflow>,
 }
 
 impl Judgement {
@@ -556,6 +574,7 @@ impl Judgement {
 			pools: vec![],
 			prices: vec![],
 			gained: vec![],
+			outflow: None,
 		}
 	}
 }
@@ -673,6 +692,52 @@ fn lp_pools(flows: &ExtrinsicFlows, signer: &AccountId, protocol: &ProtocolAccou
 			.map(|a| PoolRef::Stableswap(*a)),
 	);
 	pools
+}
+
+/// Whether `who` holds protocol funds outside the pools, which the leak rule covers.
+fn pays_out(who: &AccountId, protocol: &ProtocolAccounts) -> bool {
+	ProtocolAccounts::is_pallet_account(who) && who != protocol.omnipool_account()
+}
+
+fn outflow(c: &Candidate, protocol: &ProtocolAccounts, prices: &ExecPrices) -> Option<Outflow> {
+	// Storage writes only: event legs of contract tokens come without their mints and burns, and
+	// show payouts that never happened.
+	let delta = c.delta.as_ref()?;
+	// A leg nobody prices counts zero on either side, so adding one can't hide a payout.
+	let value = |asset: AssetId, amount: i128| prices.value(asset, amount).unwrap_or(Usd6::ZERO);
+	let mut pallets: BTreeMap<AssetId, i128> = BTreeMap::new();
+	for (&(who, asset), &(pre, post)) in &delta.balances {
+		if pays_out(&who, protocol) {
+			*pallets.entry(asset).or_default() += post as i128 - pre as i128;
+		}
+	}
+	let paid: Usd6 = pallets
+		.iter()
+		.filter(|(_, d)| **d < 0)
+		.map(|(a, d)| value(*a, d.saturating_neg()))
+		.sum();
+	let got: Usd6 = pallets
+		.iter()
+		.filter(|(_, d)| **d > 0)
+		.map(|(a, d)| value(*a, *d))
+		.sum();
+	let rewards: Usd6 = c
+		.flows
+		.rewards
+		.iter()
+		.map(|((_, asset), amount)| value(*asset, *amount as i128))
+		.sum();
+	let gain = paid.saturating_sub(rewards).saturating_sub(got);
+	let to = c
+		.flows
+		.deltas
+		.iter()
+		.filter(|(who, _)| !protocol.contains(who))
+		.map(|(who, assets)| (assets.iter().map(|(a, d)| value(*a, *d)).sum::<Usd6>(), *who))
+		.filter(|(net, _)| net.is_positive())
+		.max()
+		.map(|(_, who)| who);
+	gain.is_positive().then_some(Outflow { gain, stake: got, to })
 }
 
 /// Judge the candidate from the two state points.
@@ -828,6 +893,16 @@ pub fn judge(
 		Verdict::Allow(AllowReason::Clean)
 	};
 
+	// A payout is valued at the pool oracle's price before the candidate's own rates: a sender
+	// can trade at any rate he likes.
+	let mut slow = confirmed.clone();
+	for asset in &moved {
+		if let (Some(usd), Some(dec)) = (oracle.price_usd(*asset), oracle.decimals_of(*asset)) {
+			slow.entry(*asset).or_insert(usd * dollar_raw_price(dec));
+		}
+	}
+	let outflow = outflow(c, protocol, &ExecPrices::build(&trades, &slow, &par));
+
 	let prior = ExecPrices::build(ctx.committed_trades, &confirmed, &par);
 	let mut priced_assets: BTreeSet<AssetId> = signer
 		.and_then(|s| flows.deltas.get(&s))
@@ -863,6 +938,7 @@ pub fn judge(
 		pools,
 		prices,
 		gained,
+		outflow,
 	}
 }
 
@@ -1042,6 +1118,18 @@ mod tests {
 		post: &PointView,
 		acc: &Accumulators,
 	) -> Judgement {
+		run_priced(&Prices::empty(), th, c, plan, pre, post, acc)
+	}
+
+	fn run_priced(
+		oracle: &Prices,
+		th: Thresholds,
+		c: &Candidate,
+		plan: &ReadPlan,
+		pre: &PointView,
+		post: &PointView,
+		acc: &Accumulators,
+	) -> Judgement {
 		let p = protocol();
 		let (contracts, atoken_of) = (HashMap::new(), BTreeMap::new());
 		let cx = GuardCtx {
@@ -1051,7 +1139,7 @@ mod tests {
 			thresholds: th,
 			committed_trades: &[],
 		};
-		judge(c, plan, pre, post, &Prices::empty(), &cx, acc)
+		judge(c, plan, pre, post, oracle, &cx, acc)
 	}
 
 	#[test]
@@ -1411,5 +1499,368 @@ mod tests {
 
 		assert_eq!(j.verdict, Verdict::Inconclusive(InconclusiveReason::DecodeGap));
 		assert!(!j.verdict.blocks());
+	}
+
+	const MULE: AccountId = [7; 32];
+	const LOOT: u128 = 5_000_000_000; // $5,000 of USDT
+
+	fn treasury() -> AccountId {
+		let mut a = [0u8; 32];
+		a[..12].copy_from_slice(b"modlpy/trsry");
+		a
+	}
+
+	fn transfer(asset: AssetId, from: AccountId, to: AccountId, amount: u128) -> Decoded {
+		(
+			Phase::ApplyExtrinsic(3),
+			ChainEvent::Transfer(TransferLeg {
+				asset,
+				from: Some(from),
+				to: Some(to),
+				amount,
+			}),
+			None,
+		)
+	}
+
+	fn trade(asset_in: AssetId, amount_in: u128, asset_out: AssetId, amount_out: u128) -> Decoded {
+		(
+			Phase::ApplyExtrinsic(3),
+			ChainEvent::Trade(Trade {
+				asset_in,
+				amount_in,
+				asset_out,
+				amount_out,
+				router: false,
+			}),
+			None,
+		)
+	}
+
+	fn fee_paid() -> Decoded {
+		(
+			Phase::ApplyExtrinsic(3),
+			ChainEvent::FeePaid {
+				who: SIGNER,
+				amount: 1_000,
+			},
+			None,
+		)
+	}
+
+	/// Storage writes that move `amount` of `asset` between two accounts.
+	fn moved(
+		asset: AssetId,
+		from: AccountId,
+		to: AccountId,
+		amount: u128,
+	) -> [((AccountId, AssetId), (u128, u128)); 2] {
+		[((from, asset), (amount, 0)), ((to, asset), (0, amount))]
+	}
+
+	/// The candidate of extrinsic 3 from its `events` and balance `writes`.
+	fn paid_candidate(
+		events: Vec<Decoded>,
+		writes: impl IntoIterator<Item = ((AccountId, AssetId), (u128, u128))>,
+	) -> Candidate {
+		let delta = StateDelta {
+			balances: writes.into_iter().collect(),
+			..Default::default()
+		};
+		let c = candidate_of(events, 3, &protocol(), &HashMap::new(), None, false);
+		with_state(c, delta, &protocol(), &HashMap::new())
+	}
+
+	/// Judge the candidate with every swept balance read as zero at both points.
+	fn judge_paid(c: &Candidate, oracle: &Prices) -> Judgement {
+		let p = protocol();
+		let (contracts, atoken_of) = (HashMap::new(), BTreeMap::new());
+		let cx = GuardCtx {
+			protocol: &p,
+			contracts: &contracts,
+			atoken_of: &atoken_of,
+			thresholds: node_thresholds(),
+			committed_trades: &[],
+		};
+		let plan = plan(&NoChain, POST, c, &cx);
+		let flat = PointView {
+			balances: plan.balances.iter().map(|k| (*k, 0)).collect(),
+			..Default::default()
+		};
+		judge(c, &plan, &flat, &flat, oracle, &cx, &Accumulators::default())
+	}
+
+	fn drain_to(who: AccountId) -> Candidate {
+		paid_candidate(
+			vec![transfer(USDT, treasury(), who, LOOT), fee_paid()],
+			moved(USDT, treasury(), who, LOOT),
+		)
+	}
+
+	#[test]
+	fn judge_should_report_outflow_when_pallet_account_pays_the_signer_for_nothing() {
+		let j = judge_paid(&drain_to(SIGNER), &Prices::empty());
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(5_000_000_000),
+				stake: Usd6::ZERO,
+				to: Some(SIGNER),
+			})
+		);
+	}
+
+	#[test]
+	fn judge_should_report_outflow_when_pallet_account_pays_someone_other_than_the_signer() {
+		let j = judge_paid(&drain_to(MULE), &Prices::empty());
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(5_000_000_000),
+				stake: Usd6::ZERO,
+				to: Some(MULE),
+			})
+		);
+	}
+
+	#[test]
+	fn judge_should_count_what_the_pallet_account_got_back_as_stake_when_it_pays_more_than_it_got() {
+		let c = paid_candidate(
+			vec![
+				transfer(USDT, SIGNER, treasury(), PAY),
+				transfer(DOT, treasury(), SIGNER, 3 * GET),
+				fee_paid(),
+			],
+			moved(USDT, SIGNER, treasury(), PAY)
+				.into_iter()
+				.chain(moved(DOT, treasury(), SIGNER, 3 * GET)),
+		);
+
+		// The treasury took $100 and paid 3 DOT at $100.
+		let j = judge_paid(&c, &Prices::of(&[(DOT, 10_000_000_000, 10)]));
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(200_000_000),
+				stake: Usd6(100_000_000),
+				to: Some(SIGNER),
+			})
+		);
+	}
+
+	#[test]
+	fn judge_should_report_no_outflow_when_pallet_account_gets_as_much_as_it_pays() {
+		let c = paid_candidate(
+			vec![
+				transfer(USDT, SIGNER, treasury(), 3 * PAY),
+				transfer(DOT, treasury(), SIGNER, 3 * GET),
+				fee_paid(),
+			],
+			moved(USDT, SIGNER, treasury(), 3 * PAY)
+				.into_iter()
+				.chain(moved(DOT, treasury(), SIGNER, 3 * GET)),
+		);
+
+		let j = judge_paid(&c, &Prices::of(&[(DOT, 10_000_000_000, 10)]));
+
+		assert_eq!(j.outflow, None);
+	}
+
+	#[test]
+	fn judge_should_report_the_same_outflow_when_the_sender_adds_a_round_trip_through_a_pool() {
+		let mut events = swap_events(GET, SIGNER);
+		events.push(transfer(DOT, SIGNER, omni(), GET));
+		events.push(transfer(USDT, omni(), SIGNER, PAY));
+		events.push(trade(DOT, GET, USDT, PAY));
+		events.push(transfer(USDT, treasury(), SIGNER, LOOT));
+		let c = paid_candidate(events, moved(USDT, treasury(), SIGNER, LOOT));
+
+		let j = judge_paid(&c, &Prices::empty());
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(5_000_000_000),
+				stake: Usd6::ZERO,
+				to: Some(SIGNER),
+			})
+		);
+	}
+
+	#[test]
+	fn judge_should_report_the_same_outflow_when_the_sender_passes_funds_of_his_own_to_another_account() {
+		let c = paid_candidate(
+			vec![
+				transfer(USDT, treasury(), SIGNER, LOOT),
+				transfer(DOT, SIGNER, MULE, 40 * GET),
+				fee_paid(),
+			],
+			moved(USDT, treasury(), SIGNER, LOOT)
+				.into_iter()
+				.chain(moved(DOT, SIGNER, MULE, 40 * GET)),
+		);
+
+		let j = judge_paid(&c, &Prices::of(&[(DOT, 10_000_000_000, 10)]));
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(5_000_000_000),
+				stake: Usd6::ZERO,
+				to: Some(MULE),
+			})
+		);
+	}
+
+	#[test]
+	fn judge_should_report_outflow_when_the_payout_is_burned_in_the_same_candidate() {
+		let burn = (
+			Phase::ApplyExtrinsic(3),
+			ChainEvent::Transfer(TransferLeg {
+				asset: USDT,
+				from: Some(SIGNER),
+				to: None,
+				amount: LOOT,
+			}),
+			None,
+		);
+		let mut c = paid_candidate(
+			vec![transfer(USDT, treasury(), SIGNER, LOOT), burn, fee_paid()],
+			[((treasury(), USDT), (LOOT, 0))],
+		);
+		c.delta.as_mut().expect("has state").issuance = [(USDT, (10 * LOOT, 9 * LOOT))].into();
+
+		let j = judge_paid(&c, &Prices::empty());
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(5_000_000_000),
+				stake: Usd6::ZERO,
+				to: None,
+			})
+		);
+	}
+
+	fn dot_payout(extra: Vec<Decoded>) -> Candidate {
+		let mut events = vec![transfer(DOT, treasury(), SIGNER, 100 * GET), fee_paid()];
+		events.extend(extra);
+		paid_candidate(events, moved(DOT, treasury(), SIGNER, 100 * GET))
+	}
+
+	#[test]
+	fn judge_should_price_outflow_by_the_pool_oracle_when_block_has_no_rate_for_the_asset() {
+		let j = judge_paid(&dot_payout(vec![]), &Prices::of(&[(DOT, 250_000_000, 10)]));
+
+		assert_eq!(j.outflow.map(|o| o.gain), Some(Usd6(250_000_000)));
+	}
+
+	#[test]
+	fn judge_should_price_outflow_by_the_pool_oracle_when_the_sender_trades_the_asset_at_a_rate_of_his_own() {
+		let own_rate = trade(DOT, GET, USDT, 1);
+
+		let j = judge_paid(&dot_payout(vec![own_rate]), &Prices::of(&[(DOT, 250_000_000, 10)]));
+
+		assert_eq!(j.outflow.map(|o| o.gain), Some(Usd6(250_000_000)));
+	}
+
+	#[test]
+	fn judge_should_report_no_outflow_when_only_the_omnipool_pays() {
+		let (plan, pre, post) = views(GET, [None, None]);
+		let c = with_state(swap(GET), swap_delta(2 * GET), &protocol(), &HashMap::new());
+
+		let j = run(&c, &plan, &pre, &post, &Accumulators::default());
+
+		assert_eq!(j.outflow, None);
+	}
+
+	#[test]
+	fn judge_should_report_no_outflow_when_payout_is_a_claimed_reward() {
+		let claimed = (
+			Phase::ApplyExtrinsic(3),
+			ChainEvent::RewardClaimed {
+				who: SIGNER,
+				asset: USDT,
+				amount: LOOT,
+			},
+			None,
+		);
+		let c = paid_candidate(
+			vec![transfer(USDT, treasury(), SIGNER, LOOT), claimed, fee_paid()],
+			moved(USDT, treasury(), SIGNER, LOOT),
+		);
+
+		let j = judge_paid(&c, &Prices::empty());
+
+		assert_eq!(j.outflow, None);
+	}
+
+	#[test]
+	fn judge_should_report_no_outflow_when_candidate_comes_without_its_storage_writes() {
+		let c = candidate_of(
+			vec![transfer(USDT, treasury(), SIGNER, LOOT), fee_paid()],
+			3,
+			&protocol(),
+			&HashMap::new(),
+			None,
+			false,
+		);
+
+		let j = judge_paid(&c, &Prices::empty());
+
+		assert_eq!(j.outflow, None);
+	}
+
+	#[test]
+	fn judge_should_report_no_outflow_when_only_an_event_leg_of_a_contract_token_leaves_a_pallet_account() {
+		const HOLLAR: AssetId = 222;
+		let contracts = HashMap::from([(H160::repeat_byte(1), HOLLAR)]);
+		let events = vec![
+			transfer(HOLLAR, treasury(), SIGNER, 5_000_000_000_000_000_000_000),
+			fee_paid(),
+		];
+		let c = with_state(
+			candidate_of(events, 3, &protocol(), &contracts, None, false),
+			StateDelta::default(),
+			&protocol(),
+			&contracts,
+		);
+
+		let j = judge_paid(&c, &Prices::of(&[(HOLLAR, 100_000_000, 18)]));
+
+		assert_eq!(j.outflow, None);
+	}
+
+	#[test]
+	fn is_candidate_should_be_true_when_pallet_account_balance_falls_without_an_event() {
+		let quiet = paid_candidate(vec![fee_paid()], moved(USDT, treasury(), MULE, LOOT));
+
+		assert!(is_candidate(&quiet));
+	}
+
+	#[test]
+	fn judge_should_report_outflow_when_pallet_account_balance_falls_without_an_event() {
+		let quiet = paid_candidate(vec![fee_paid()], moved(DOT, treasury(), MULE, 100 * GET));
+
+		let j = judge_paid(&quiet, &Prices::of(&[(DOT, 250_000_000, 10)]));
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(250_000_000),
+				stake: Usd6::ZERO,
+				to: Some(MULE),
+			})
+		);
+	}
+
+	#[test]
+	fn is_candidate_should_be_false_when_pallet_account_balance_only_rises() {
+		let fee = paid_candidate(vec![fee_paid()], moved(0, SIGNER, treasury(), 1_000));
+
+		assert!(!is_candidate(&fee));
 	}
 }

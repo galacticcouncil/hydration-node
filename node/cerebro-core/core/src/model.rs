@@ -1,7 +1,7 @@
 //! Normalized per-block event model — what the chain mapper hands to detection.
 //! Populated module-by-module during the Phase-1 port (see docs/port-checklist.md).
 
-use crate::{AccountId, AssetId, Balance, EvmAddress};
+use crate::{AccountId, AssetId, Balance, EvmAddress, EvmWord};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Hook-phase (on_initialize/on_finalize) events bucket into pseudo-extrinsics at or above this
@@ -65,7 +65,10 @@ pub struct StateDelta {
 	pub xyk_pools: BTreeSet<AccountId>,
 	/// Venues that changed but have no leak model yet, as `Pallet.Item`.
 	pub unmodelled: BTreeSet<String>,
-	pub evm_slots: BTreeSet<(EvmAddress, [u8; 32])>,
+	/// `(contract, slot)` → value before and after, zero when absent.
+	pub evm_slots: BTreeMap<(EvmAddress, EvmWord), (EvmWord, EvmWord)>,
+	/// The extrinsic queued a message for another chain.
+	pub xcm_out: bool,
 	/// Writes outside the decode table, counted per `Pallet.Item`.
 	pub other: BTreeMap<String, u32>,
 	/// Writes to a decoded item whose value didn't decode.
@@ -128,6 +131,10 @@ pub enum ChainEvent {
 	FeePaid {
 		who: AccountId,
 		amount: Balance,
+	},
+	/// An Ethereum-style transaction ran: it pays no substrate fee, so this is its only actor.
+	EvmSender {
+		who: AccountId,
 	},
 	/// Rewards claimed — staking or liquidity-mining, in any currency (earned yield — folded out
 	/// of profit).

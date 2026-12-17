@@ -49,16 +49,28 @@ where
 }
 
 /// The builder's per-transaction changes in cerebro's shape. Appended keys (event lists) carry no
-/// earlier value and no balance, so they are left out.
+/// earlier value and no balance, so they are left out, except outbound message queues: there the
+/// append itself is the signal.
 pub fn changes(changes: sp_api::TransactionChanges) -> Vec<cerebro_hydration::state::Change> {
+	use cerebro_hydration::state::{outbound_queue, Change};
+	let appended = changes
+		.appended
+		.into_iter()
+		.filter(|key| outbound_queue(key))
+		.map(|key| Change {
+			key,
+			pre: None,
+			post: None,
+		});
 	changes
 		.changes
 		.into_iter()
-		.map(|c| cerebro_hydration::state::Change {
+		.map(|c| Change {
 			key: c.key,
 			pre: c.pre,
 			post: c.post,
 		})
+		.chain(appended)
 		.collect()
 }
 
@@ -182,7 +194,30 @@ where
 
 #[cfg(test)]
 mod tests {
-	use super::slice;
+	use super::{changes, slice};
+	use sp_api::{KeyChange, TransactionChanges};
+
+	#[test]
+	fn changes_should_keep_appended_key_when_it_is_an_outbound_message_queue() {
+		let queue = [
+			sp_core::twox_128(b"ParachainSystem"),
+			sp_core::twox_128(b"PendingUpwardMessages"),
+		]
+		.concat();
+		let events = [sp_core::twox_128(b"System"), sp_core::twox_128(b"Events")].concat();
+
+		let out = changes(TransactionChanges {
+			changes: vec![KeyChange {
+				key: vec![1],
+				pre: None,
+				post: Some(vec![2]),
+			}],
+			appended: vec![events, queue.clone()],
+		});
+
+		let keys: Vec<Vec<u8>> = out.into_iter().map(|c| c.key).collect();
+		assert_eq!(keys, vec![vec![1], queue]);
+	}
 
 	#[test]
 	fn slice_should_cap_at_max_len_when_value_is_longer() {

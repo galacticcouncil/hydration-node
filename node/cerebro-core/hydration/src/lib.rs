@@ -7,6 +7,7 @@ pub mod accounts;
 pub mod balance;
 pub mod decode;
 pub mod guard;
+pub mod mm;
 pub mod permit;
 pub mod pricing;
 pub mod provider;
