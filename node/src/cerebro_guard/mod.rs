@@ -7,6 +7,7 @@ pub mod events;
 pub mod hold;
 pub mod lending;
 pub mod monitor;
+pub mod outside;
 pub mod rpc;
 pub mod shadow;
 pub mod transport;
@@ -116,11 +117,13 @@ pub struct GuardConfig {
 	pub cache_refresh: u32,
 	pub ban_seconds: u64,
 	pub lending: LendingConfig,
+	pub outside: outside::OutsideConfig,
 }
 
 impl GuardConfig {
-	pub fn from_cli(cli: &CerebroGuardCli, ban_seconds: u64) -> Self {
-		Self {
+	pub fn from_cli(cli: &CerebroGuardCli, ban_seconds: u64) -> Result<Self, String> {
+		let outside = lending::outside_config(&cli.lending)?;
+		Ok(Self {
 			mode: cli.cerebro_guard,
 			monitor: cli.cerebro_guard_monitor,
 			thresholds: Thresholds {
@@ -136,7 +139,8 @@ impl GuardConfig {
 			cache_refresh: cli.cerebro_guard_cache_refresh,
 			ban_seconds,
 			lending: LendingConfig::from_cli(&cli.lending),
-		}
+			outside,
+		})
 	}
 }
 
@@ -388,9 +392,13 @@ pub struct Shared {
 	pub stats: Mutex<Stats>,
 	pub state: Mutex<RuntimeState>,
 	pub best: AtomicU32,
+	/// Wakes the outside-price task for a refetch.
+	pub refetch: tokio::sync::Notify,
 	metrics: Option<Metrics>,
 	shadow: Option<JsonlWriter>,
 	audit: Option<JsonlWriter>,
+	/// Outside-price rounds and comparisons, kept out of the audit log and its warnings.
+	outside: Option<JsonlWriter>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -424,9 +432,23 @@ impl Shared {
 			probes: Mutex::new(Vec::new()),
 			stats: Mutex::new(Stats::default()),
 			best: AtomicU32::new(0),
+			refetch: tokio::sync::Notify::new(),
 			metrics,
 			shadow: open("shadow.jsonl"),
 			audit: open("audit.jsonl"),
+			outside: open("outside.jsonl"),
+		}
+	}
+
+	/// Ask the outside-price task to fetch now. Never waits.
+	pub fn signal_refetch(&self) {
+		self.bump("outside:refetch:signalled".into());
+		self.refetch.notify_one();
+	}
+
+	pub fn outside_record(&self, record: &serde_json::Value) {
+		if let Some(w) = &self.outside {
+			w.write(record);
 		}
 	}
 
@@ -1312,7 +1334,7 @@ where
 mod tests {
 	use super::*;
 
-	fn config(mode: GuardMode) -> GuardConfig {
+	pub(super) fn config(mode: GuardMode) -> GuardConfig {
 		GuardConfig {
 			mode,
 			monitor: false,
@@ -1328,11 +1350,18 @@ mod tests {
 			cache_refresh: 300,
 			ban_seconds: 1800,
 			lending: LendingConfig::off(),
+			outside: Default::default(),
 		}
 	}
 
 	fn shared(mode: GuardMode) -> Shared {
 		Shared::new(config(mode), None, None)
+	}
+
+	fn shared_outside(mode: GuardMode, outside: Action) -> Shared {
+		let mut config = config(mode);
+		config.lending.screen.ceilings.outside = outside;
+		Shared::new(config, None, None)
 	}
 
 	fn recorded(name: &str, monitor: Option<&'static str>) -> String {
@@ -1391,6 +1420,7 @@ mod tests {
 					stake: 0.0,
 				},
 				zone: Zone::Alarming,
+				position: None,
 			}],
 			prices: None,
 			action: Action::Hold,
@@ -1415,8 +1445,8 @@ mod tests {
 		let off = <Cli as clap::Parser>::parse_from(["node"]);
 		let on = <Cli as clap::Parser>::parse_from(["node", "--cerebro-guard-monitor"]);
 
-		assert!(!GuardConfig::from_cli(&off.guard, 1800).monitor);
-		assert!(GuardConfig::from_cli(&on.guard, 1800).monitor);
+		assert!(!GuardConfig::from_cli(&off.guard, 1800).unwrap().monitor);
+		assert!(GuardConfig::from_cli(&on.guard, 1800).unwrap().monitor);
 	}
 
 	fn ctx(deadline_in: Duration) -> GuardContext<Block> {
@@ -1451,7 +1481,7 @@ mod tests {
 	#[test]
 	fn guard_config_should_hold_on_any_pool_leak_when_flags_are_unset() {
 		let cli = <Cli as clap::Parser>::parse_from(["node"]);
-		let config = GuardConfig::from_cli(&cli.guard, 1800);
+		let config = GuardConfig::from_cli(&cli.guard, 1800).unwrap();
 		let th = config.thresholds;
 
 		assert_eq!(config.mode, GuardMode::Hold);
@@ -1617,5 +1647,213 @@ mod tests {
 		fn assert_send<T: Send>() {}
 		assert_send::<Session<'static>>();
 		assert_send::<Box<dyn GuardSession<Block, crate::service::ParachainClient, H256> + Send>>();
+	}
+
+	fn degraded_delay(action: Action, state: cerebro_core::lending::QuoteState) -> lending::Lent {
+		use cerebro_core::lending::{Finding, OutsideQuote, Side, Zone};
+
+		lending::Lent {
+			findings: vec![Finding::Outside {
+				user: [9; 20],
+				reserve: [1; 20],
+				side: Side::Collateral,
+				amount: 1.0,
+				oracle: 140.0,
+				quote: OutsideQuote {
+					usd: 100.0,
+					state,
+					age_secs: 900,
+					observed_at: Some(1_797_621_382),
+				},
+				zone: Zone::Suspicious,
+			}],
+			prices: None,
+			action,
+			actor: Some([9; 32]),
+			age: None,
+			took: Duration::ZERO,
+		}
+	}
+
+	#[test]
+	fn refetch_should_be_signalled_when_monitor_would_defer() {
+		use cerebro_core::lending::QuoteState;
+		use futures::FutureExt;
+
+		let shared = shared_outside(GuardMode::Shadow, Action::Hold);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: false });
+
+		let kept_out = session.lend_verdict(
+			&H256::repeat_byte(3),
+			&degraded_delay(Action::Defer, QuoteState::Degraded),
+			&Default::default(),
+			false,
+		);
+
+		assert!(!kept_out);
+		let counters = lock(&shared.stats).counters.clone();
+		assert_eq!(counters.get("outside:refetch:signalled"), Some(&1));
+		assert_eq!(counters.get("lend:would_defer:outside"), Some(&1));
+		assert!(shared.refetch.notified().now_or_never().is_some());
+	}
+
+	#[test]
+	fn refetch_should_not_block_judgement_when_requested() {
+		use cerebro_core::lending::QuoteState;
+		use futures::FutureExt;
+
+		let shared = shared_outside(GuardMode::Hold, Action::Hold);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: true });
+		let hash = H256::repeat_byte(4);
+
+		let started = Instant::now();
+		let kept_out = session.lend_verdict(
+			&hash,
+			&degraded_delay(Action::Defer, QuoteState::Degraded),
+			&Default::default(),
+			true,
+		);
+
+		assert!(kept_out);
+		assert!(started.elapsed() < Duration::from_secs(1));
+		assert_eq!(lock(&shared.deferrals).age(&hash.0, 100), Some(0));
+		assert!(shared.refetch.notified().now_or_never().is_some());
+	}
+
+	#[test]
+	fn refetch_should_not_be_signalled_when_the_delay_does_not_rest_on_a_degraded_quote() {
+		use cerebro_core::lending::QuoteState;
+		use futures::FutureExt;
+
+		let shared = shared_outside(GuardMode::Hold, Action::Hold);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: true });
+
+		for (i, lent) in [
+			degraded_delay(Action::Defer, QuoteState::Fresh),
+			degraded_delay(Action::Hold, QuoteState::Degraded),
+			degraded_delay(Action::Flag, QuoteState::Degraded),
+		]
+		.iter()
+		.enumerate()
+		{
+			session.lend_verdict(&H256::repeat_byte(10 + i as u8), lent, &Default::default(), true);
+		}
+
+		assert_eq!(lock(&shared.stats).counters.get("outside:refetch:signalled"), None);
+		assert!(shared.refetch.notified().now_or_never().is_none());
+	}
+
+	#[test]
+	fn refetch_should_not_be_signalled_when_outside_rule_may_only_flag() {
+		use cerebro_core::lending::QuoteState;
+		use futures::FutureExt;
+
+		let shared = shared_outside(GuardMode::Hold, Action::Flag);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: true });
+
+		session.lend_verdict(
+			&H256::repeat_byte(5),
+			&degraded_delay(Action::Defer, QuoteState::Degraded),
+			&Default::default(),
+			true,
+		);
+
+		assert_eq!(lock(&shared.stats).counters.get("outside:refetch:signalled"), None);
+		assert!(shared.refetch.notified().now_or_never().is_none());
+	}
+
+	#[test]
+	fn guard_config_should_default_outside_rule_to_hold_on_coingecko() {
+		let cli = <Cli as clap::Parser>::parse_from(["node"]);
+
+		let config = GuardConfig::from_cli(&cli.guard, 1800).unwrap();
+
+		let screen = config.lending.screen;
+		assert_eq!(screen.ceilings.outside, Action::Hold);
+		assert_eq!(screen.limits.outside_margin, 1.3);
+		assert_eq!(
+			screen.windows,
+			cerebro_hydration::quotes::Windows {
+				fresh_secs: 720,
+				max_age_secs: 1_800,
+			}
+		);
+		assert_eq!(config.outside, outside::OutsideConfig::default());
+	}
+
+	#[test]
+	fn guard_config_should_take_outside_flags_when_they_are_given() {
+		let cli = <Cli as clap::Parser>::parse_from([
+			"node",
+			"--cerebro-guard-lend-outside",
+			"flag",
+			"--cerebro-guard-outside-margin",
+			"1.5",
+			"--cerebro-guard-outside-interval-secs",
+			"300",
+			"--cerebro-guard-outside-fresh-secs",
+			"400",
+			"--cerebro-guard-outside-max-age-secs",
+			"900",
+			"--cerebro-guard-outside-refetch-secs",
+			"120",
+		]);
+
+		let config = GuardConfig::from_cli(&cli.guard, 1800).unwrap();
+
+		assert_eq!(config.lending.screen.ceilings.outside, Action::Flag);
+		assert_eq!(config.lending.screen.limits.outside_margin, 1.5);
+		assert_eq!(
+			(
+				config.lending.screen.windows.fresh_secs,
+				config.lending.screen.windows.max_age_secs
+			),
+			(400, 900)
+		);
+		assert_eq!(
+			(config.outside.interval, config.outside.refetch),
+			(Duration::from_secs(300), Some(Duration::from_secs(120)))
+		);
+	}
+
+	#[test]
+	fn start_should_fail_when_feed_name_is_unknown() {
+		let cli = <Cli as clap::Parser>::parse_from(["node", "--cerebro-guard-outside-feed", "nope"]);
+
+		assert_eq!(
+			GuardConfig::from_cli(&cli.guard, 1800).err().as_deref(),
+			Some("unknown --cerebro-guard-outside-feed nope")
+		);
+	}
+
+	#[test]
+	fn start_should_fail_when_margin_or_windows_are_out_of_order() {
+		for args in [
+			&["--cerebro-guard-outside-margin", "1.0"][..],
+			&["--cerebro-guard-outside-margin", "NaN"],
+			&["--cerebro-guard-outside-interval-secs", "0"],
+			&["--cerebro-guard-outside-interval-secs", "800"],
+			&["--cerebro-guard-outside-fresh-secs", "1800"],
+			&["--cerebro-guard-outside-refetch-secs", "0"],
+		] {
+			let cli = <Cli as clap::Parser>::parse_from(std::iter::once("node").chain(args.iter().copied()));
+
+			assert!(GuardConfig::from_cli(&cli.guard, 1800).is_err(), "{args:?}");
+		}
+	}
+
+	#[test]
+	fn start_should_fail_when_given_map_file_is_invalid() {
+		let path = std::env::temp_dir().join(format!("cerebro-bad-map-{}.json", std::process::id()));
+		std::fs::write(&path, "{ not json").unwrap();
+		let bad = <Cli as clap::Parser>::parse_from(["node", "--cerebro-guard-outside-map", path.to_str().unwrap()]);
+		let missing =
+			<Cli as clap::Parser>::parse_from(["node", "--cerebro-guard-outside-map", "/nonexistent/map.json"]);
+
+		let bad = GuardConfig::from_cli(&bad.guard, 1800);
+		std::fs::remove_file(&path).unwrap();
+
+		assert!(bad.err().is_some_and(|e| e.starts_with("--cerebro-guard-outside-map ")));
+		assert!(GuardConfig::from_cli(&missing.guard, 1800).is_err());
 	}
 }

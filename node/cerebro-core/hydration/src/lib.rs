@@ -11,6 +11,7 @@ pub mod mm;
 pub mod permit;
 pub mod pricing;
 pub mod provider;
+pub mod quotes;
 pub mod readers;
 pub mod snapshot;
 pub mod spec;

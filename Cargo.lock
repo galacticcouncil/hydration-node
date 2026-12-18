@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "cerebro-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hydra-dx-math",
  "primitive-types 0.13.1",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "cerebro-hydration"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cerebro-core",
  "fp-evm",
@@ -5735,7 +5735,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx"
-version = "15.9.5"
+version = "15.10.0"
 dependencies = [
  "amm-simulator",
  "async-trait",

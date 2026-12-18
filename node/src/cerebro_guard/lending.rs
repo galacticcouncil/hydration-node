@@ -2,16 +2,19 @@
 //! transaction of a block being built, and the observer of imported blocks.
 
 use super::hold::Held;
+use super::outside::{self, OutsideConfig};
 use super::{lock, shadow, Session, Shared, Stage};
 use cerebro_core::lending::{
-	gain_zone, health_zone, settle, Action, Ceilings, Finding, Gain, GainSource, Limits, Zone,
+	gain_zone, health_zone, settle, Action, Ceilings, Finding, Gain, GainSource, Limits, QuoteState, Zone,
 };
 use cerebro_hydration::decode::RawDebtLeg;
 use cerebro_hydration::guard::{Candidate, Judgement, POST};
 use cerebro_hydration::mm::{self, Market, ScreenCfg, Screened, Tx};
+use cerebro_hydration::quotes::Windows;
 use cerebro_hydration::Transport;
 use sp_core::H256;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -99,6 +102,84 @@ pub struct LendingCli {
 	/// Record every measurement of the lending rules, not only findings.
 	#[arg(long)]
 	pub cerebro_guard_lend_record_clear: bool,
+
+	/// Most the guard does when a borrow or a withdrawal leaves debt against a reserve the money
+	/// market prices in the borrower's favour, by the margin or more, against a price from outside
+	/// the chain. `off` also stops fetching outside prices; an operator's price keeps working.
+	#[arg(long, value_enum, default_value_t = RuleAction::Hold)]
+	pub cerebro_guard_lend_outside: RuleAction,
+
+	/// Ratio between the oracle's and an outside price from which a leg is off.
+	#[arg(long, default_value_t = 1.3)]
+	pub cerebro_guard_outside_margin: f64,
+
+	/// Seconds between scheduled fetches of outside prices.
+	#[arg(long, default_value_t = 600)]
+	pub cerebro_guard_outside_interval_secs: u64,
+
+	/// Age in seconds below which an outside price may stop a transaction.
+	#[arg(long, default_value_t = 720)]
+	pub cerebro_guard_outside_fresh_secs: u64,
+
+	/// Age in seconds from which an outside price is ignored.
+	#[arg(long, default_value_t = 1800)]
+	pub cerebro_guard_outside_max_age_secs: u64,
+
+	/// JSON map from money-market reserves to each feed's ids, replacing the built-in map. Unlike
+	/// that one, which applies on mainnet only, a given map applies on any chain. Reread before each
+	/// fetch.
+	#[arg(long)]
+	pub cerebro_guard_outside_map: Option<PathBuf>,
+
+	/// Where outside prices come from. A key is read from the environment, never from a flag:
+	/// `COINGECKO_PRO_API_KEY` or `COINGECKO_DEMO_API_KEY`.
+	#[arg(long, default_value = "coingecko")]
+	pub cerebro_guard_outside_feed: String,
+
+	/// Shortest gap in seconds between fetches asked for by delayed transactions. Defaults to what
+	/// the feed's plan allows.
+	#[arg(long)]
+	pub cerebro_guard_outside_refetch_secs: Option<u64>,
+}
+
+/// The outside-price settings, checked: the feed is known, the margin above 1, the windows in
+/// order and a given map file readable.
+pub fn outside_config(cli: &LendingCli) -> Result<OutsideConfig, String> {
+	if !outside::known(&cli.cerebro_guard_outside_feed) {
+		return Err(format!(
+			"unknown --cerebro-guard-outside-feed {}",
+			cli.cerebro_guard_outside_feed
+		));
+	}
+	let margin = cli.cerebro_guard_outside_margin;
+	if !(margin.is_finite() && margin > 1.0) {
+		return Err(format!(
+			"--cerebro-guard-outside-margin {margin} must be a number above 1"
+		));
+	}
+	let (interval, fresh, max_age) = (
+		cli.cerebro_guard_outside_interval_secs,
+		cli.cerebro_guard_outside_fresh_secs,
+		cli.cerebro_guard_outside_max_age_secs,
+	);
+	if !(0 < interval && interval <= fresh && fresh < max_age) {
+		return Err(format!(
+			"outside price windows must keep 0 < interval ({interval}) <= fresh ({fresh}) < max age ({max_age})"
+		));
+	}
+	if cli.cerebro_guard_outside_refetch_secs == Some(0) {
+		return Err("--cerebro-guard-outside-refetch-secs must be above 0".into());
+	}
+	if let Some(path) = &cli.cerebro_guard_outside_map {
+		outside::read_map(path, &cli.cerebro_guard_outside_feed)
+			.map_err(|e| format!("--cerebro-guard-outside-map {e}"))?;
+	}
+	Ok(OutsideConfig {
+		feed: cli.cerebro_guard_outside_feed.clone(),
+		map: cli.cerebro_guard_outside_map.clone(),
+		interval: Duration::from_secs(interval),
+		refetch: cli.cerebro_guard_outside_refetch_secs.map(Duration::from_secs),
+	})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,16 +201,22 @@ impl LendingConfig {
 					flow: cli.cerebro_guard_lend_flow.into(),
 					exit: cli.cerebro_guard_lend_exit.into(),
 					gain: cli.cerebro_guard_gain.into(),
+					outside: cli.cerebro_guard_lend_outside.into(),
 				},
 				limits: Limits {
 					gain_suspect_usd: cli.cerebro_guard_gain_suspect_usd,
 					gain_alarm_usd: cli.cerebro_guard_gain_alarm_usd,
+					outside_margin: cli.cerebro_guard_outside_margin,
 					..Limits::default()
 				},
 				history_window: cli.cerebro_guard_lend_history_blocks,
 				flow_window: cli.cerebro_guard_lend_flow_blocks,
 				watch_blocks: cli.cerebro_guard_lend_watch_blocks,
 				report_clear: cli.cerebro_guard_lend_record_clear,
+				windows: Windows {
+					fresh_secs: cli.cerebro_guard_outside_fresh_secs,
+					max_age_secs: cli.cerebro_guard_outside_max_age_secs,
+				},
 			},
 			defer_blocks: cli.cerebro_guard_defer_blocks,
 			defer_max_blocks: cli.cerebro_guard_defer_max_blocks,
@@ -150,12 +237,17 @@ impl LendingConfig {
 					flow: off,
 					exit: off,
 					gain: off,
+					outside: off,
 				},
 				limits: Limits::default(),
 				history_window: 0,
 				flow_window: 0,
 				watch_blocks: 0,
 				report_clear: false,
+				windows: Windows {
+					fresh_secs: 720,
+					max_age_secs: 1_800,
+				},
 			},
 			defer_blocks: 0,
 			defer_max_blocks: 0,
@@ -195,6 +287,8 @@ impl LendCtx<'_> {
 			legs,
 			actor: cand.flows.signer,
 			before: self.before,
+			clock: Instant::now(),
+			deferred: self.age.is_some(),
 		};
 		let Screened { findings, prices } =
 			mm::screen(t, H256(POST), self.market, &tx, &lock(&self.shared.watch), &cfg.screen);
@@ -242,7 +336,24 @@ fn payout_finding(j: &Judgement, cfg: &ScreenCfg) -> Option<Finding> {
 		source: GainSource::Payout,
 		gain,
 		zone,
+		position: None,
 	})
+}
+
+/// A delay that rests on a degraded outside quote asks for a fresh one.
+fn asks_refetch(lent: &Lent, ceilings: &Ceilings) -> bool {
+	lent.action == Action::Defer
+		&& ceilings.outside >= Action::Defer
+		&& lent.findings.iter().any(|f| {
+			matches!(
+				f,
+				Finding::Outside {
+					quote,
+					zone: Zone::Suspicious,
+					..
+				} if quote.state == QuoteState::Degraded
+			)
+		})
 }
 
 fn worst(findings: &[Finding]) -> String {
@@ -264,6 +375,9 @@ impl Session<'_> {
 			return false;
 		}
 		lock(&shared.watch).note(&lent.findings, lent.actor, number, &cfg.screen);
+		if asks_refetch(lent, &cfg.screen.ceilings) {
+			shared.signal_refetch();
+		}
 		let label = match (lent.action, enforce) {
 			(Action::Hold, true) => "hold",
 			(Action::Defer, true) => "defer",
@@ -352,7 +466,7 @@ pub fn observe_block<T: Transport>(shared: &Shared, t: &T, hash: H256, number: u
 	};
 	let started = Instant::now();
 	let prices = mm::oracle_prices(t, market, hash);
-	let snap = lock(&shared.watch).snapshot(market, &prices, number, cfg);
+	let snap = lock(&shared.watch).snapshot(market, &prices, number, cfg, Instant::now());
 	let obs = mm::observe(t, hash, number, market, &caches.protocol, prices, &snap, cfg);
 	if !obs.findings.is_empty() {
 		for rule in rules(&obs.findings) {
@@ -381,7 +495,11 @@ fn probe<T: Transport>(shared: &Shared, t: &T, market: &Market, hash: H256, numb
 	}
 	let cfg = &shared.config.lending.screen;
 	let prices = mm::oracle_prices(t, market, hash);
-	let views = lock(&shared.watch).views(market, &prices, number, cfg);
+	let views = {
+		let w = lock(&shared.watch);
+		let quotes = w.quotes.views(Instant::now(), &cfg.windows);
+		w.views(market, &prices, number, cfg, &quotes)
+	};
 	for user in users {
 		let position = mm::user_config(t, market, user, hash)
 			.and_then(|config| mm::position(t, market, user, config, &views, hash));
@@ -393,6 +511,7 @@ fn probe<T: Transport>(shared: &Shared, t: &T, market: &Market, hash: H256, numb
 			user: user.0,
 			zone: health_zone(&health, &cfg.limits),
 			health,
+			position: position.clone(),
 		};
 		shared.bump(format!("lend:probe:{}", finding.zone().as_str()));
 		shared.audit(shadow::audit(
@@ -440,6 +559,7 @@ mod tests {
 			source: GainSource::Payout,
 			gain: Gain { gain, stake },
 			zone,
+			position: None,
 		}
 	}
 

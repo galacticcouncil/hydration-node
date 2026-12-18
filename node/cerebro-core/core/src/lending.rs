@@ -50,6 +50,8 @@ pub struct PriceView {
 	pub hist: Option<(f64, f64)>,
 	pub pool: Option<f64>,
 	pub outside: Option<f64>,
+	/// `outside` came from the automatic feed, not from an operator.
+	pub outside_from_feed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +80,8 @@ pub struct Limits {
 	/// A gain is judged as a share of what was put in for it.
 	pub gain_suspect_ratio: f64,
 	pub gain_alarm_ratio: f64,
+	/// An outside price this far from the oracle's, in the borrower's favour, contradicts it.
+	pub outside_margin: f64,
 }
 
 impl Default for Limits {
@@ -97,6 +101,7 @@ impl Default for Limits {
 			gain_alarm_usd: 10_000.0,
 			gain_suspect_ratio: 0.2,
 			gain_alarm_ratio: 1.0,
+			outside_margin: 1.3,
 		}
 	}
 }
@@ -117,12 +122,16 @@ pub fn price_step_zone(prev: f64, v: &PriceView, l: &Limits) -> Zone {
 	if step < l.step_ignore {
 		return Zone::Clear;
 	}
-	let witnesses = [v.pool, v.outside];
-	let confirms = witnesses
+	let confirms = [v.pool, v.outside]
 		.iter()
 		.flatten()
 		.any(|w| spread(v.oracle, *w) < l.step_confirm);
-	let contradicts = witnesses.iter().flatten().any(|w| spread(v.oracle, *w) >= l.step_far);
+	// A feed's quote can be minutes old. Behind a real crash it would hold the very update that lets
+	// liquidations through, so it may confirm a step but never contradict one.
+	let contradicts = [v.pool, v.outside.filter(|_| !v.outside_from_feed)]
+		.iter()
+		.flatten()
+		.any(|w| spread(v.oracle, *w) >= l.step_far);
 	// A real crash must reach liquidations, however large the step.
 	if confirms && !contradicts {
 		return Zone::Clear;
@@ -206,16 +215,22 @@ impl Position {
 	/// less of it. The pool price can be the oracle's own source: it stands in for history only
 	/// when there is none. `None` when no witness can price the collateral.
 	pub fn uncovered(&self) -> Option<Gain> {
+		self.uncovered_by().map(|(gain, _)| gain)
+	}
+
+	/// [`Position::uncovered`] and the witness that set it: `history`, `pool` or `outside`.
+	pub fn uncovered_by(&self) -> Option<(Gain, &'static str)> {
 		let [hist, pool, outside] = WITNESSES.each_ref().map(|(low, high)| {
 			self.sides(low, high, |_| 1.0).map(|(covered, owed)| Gain {
 				gain: (owed - covered).max(0.0),
 				stake: covered,
 			})
 		});
-		[hist.or(pool), outside]
+		let by_history = hist.map(|g| (g, "history")).or(pool.map(|g| (g, "pool")));
+		[by_history, outside.map(|g| (g, "outside"))]
 			.into_iter()
 			.flatten()
-			.min_by(|a, b| a.gain.total_cmp(&b.gain))
+			.min_by(|a, b| a.0.gain.total_cmp(&b.0.gain))
 	}
 
 	pub fn health(&self) -> Health {
@@ -291,6 +306,72 @@ pub struct Flow {
 	pub breadth: usize,
 }
 
+/// How far an outside price can be trusted when it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteState {
+	/// May stop a transaction.
+	Fresh,
+	/// May delay a transaction once, never stop one.
+	Degraded,
+	Expired,
+	Missing,
+}
+
+impl QuoteState {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			QuoteState::Fresh => "fresh",
+			QuoteState::Degraded => "degraded",
+			QuoteState::Expired => "expired",
+			QuoteState::Missing => "missing",
+		}
+	}
+}
+
+/// A price from outside the chain as one judgement reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutsideQuote {
+	pub usd: f64,
+	pub state: QuoteState,
+	pub age_secs: u64,
+	/// When the provider says it observed the price, in UNIX seconds.
+	pub observed_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+	Collateral,
+	Debt,
+}
+
+impl Side {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Side::Collateral => "collateral",
+			Side::Debt => "debt",
+		}
+	}
+}
+
+/// Judge one leg of a position with debt against an outside price. The leg is off when the oracle
+/// favours the borrower by the margin or more: collateral priced too high, debt too low.
+pub fn outside_zone(side: Side, oracle: f64, q: &OutsideQuote, deferred: bool, l: &Limits) -> Zone {
+	let favours = match side {
+		Side::Collateral => oracle > q.usd,
+		Side::Debt => oracle < q.usd,
+	};
+	if !favours || spread(oracle, q.usd) < l.outside_margin {
+		return Zone::Clear;
+	}
+	match q.state {
+		QuoteState::Fresh => Zone::Alarming,
+		// Judged again after the delay, the transaction goes by the other rules alone: an outage
+		// costs one delay and can never become a hold.
+		QuoteState::Degraded if !deferred => Zone::Suspicious,
+		_ => Zone::Clear,
+	}
+}
+
 /// Quantities alone never alarm: a large honest borrower looks the same.
 pub fn flow_zone(f: &Flow, l: &Limits) -> Zone {
 	if f.tx_share >= l.flow_tx_share || f.window_share >= l.flow_window_share || f.breadth >= l.flow_breadth {
@@ -314,6 +395,8 @@ pub enum Finding {
 		user: EvmAddress,
 		health: Health,
 		zone: Zone,
+		/// The position as the rule priced it.
+		position: Position,
 	},
 	Flow {
 		reserve: EvmAddress,
@@ -329,6 +412,20 @@ pub enum Finding {
 		source: GainSource,
 		gain: Gain,
 		zone: Zone,
+		/// The position behind an uncovered debt.
+		position: Option<Position>,
+	},
+	/// A leg of a position with debt is priced in the borrower's favour against a price from
+	/// outside the chain.
+	Outside {
+		user: EvmAddress,
+		reserve: EvmAddress,
+		side: Side,
+		/// Whole tokens.
+		amount: f64,
+		oracle: f64,
+		quote: OutsideQuote,
+		zone: Zone,
 	},
 }
 
@@ -339,7 +436,8 @@ impl Finding {
 			Finding::PriceStep { zone, .. }
 			| Finding::Health { zone, .. }
 			| Finding::Flow { zone, .. }
-			| Finding::Gain { zone, .. } => *zone,
+			| Finding::Gain { zone, .. }
+			| Finding::Outside { zone, .. } => *zone,
 		}
 	}
 
@@ -351,6 +449,7 @@ impl Finding {
 			Finding::Flow { .. } => "flow",
 			Finding::Exit { .. } => "exit",
 			Finding::Gain { .. } => "gain",
+			Finding::Outside { .. } => "outside",
 		}
 	}
 }
@@ -368,6 +467,7 @@ pub struct Ceilings {
 	pub flow: Action,
 	pub exit: Action,
 	pub gain: Action,
+	pub outside: Action,
 }
 
 impl Ceilings {
@@ -379,6 +479,7 @@ impl Ceilings {
 			Finding::Flow { .. } => self.flow,
 			Finding::Exit { .. } => self.exit,
 			Finding::Gain { .. } => self.gain,
+			Finding::Outside { .. } => self.outside,
 		}
 	}
 
@@ -477,7 +578,12 @@ impl History {
 	}
 
 	pub fn last(&self, reserve: &EvmAddress) -> Option<f64> {
-		self.samples.get(reserve)?.back().map(|(_, p)| *p)
+		self.last_sample(reserve).map(|(_, p)| p)
+	}
+
+	/// The newest answer and the block it was sampled at.
+	pub fn last_sample(&self, reserve: &EvmAddress) -> Option<(u32, f64)> {
+		self.samples.get(reserve)?.back().copied()
 	}
 
 	/// Lowest and highest answer sampled at or after `since`.
@@ -617,6 +723,7 @@ mod tests {
 			hist,
 			pool,
 			outside: None,
+			outside_from_feed: false,
 		}
 	}
 
@@ -688,9 +795,37 @@ mod tests {
 			hist: Some((738.0, 739.0)),
 			pool: Some(1_000.0),
 			outside: Some(739.0),
+			outside_from_feed: false,
 		};
 
 		assert_eq!(price_step_zone(738.96, &v, &limits()), Zone::Alarming);
+	}
+
+	#[test]
+	fn price_step_zone_should_be_clear_when_lagging_feed_price_contradicts_what_pool_confirms() {
+		let crash = PriceView {
+			oracle: 65.0,
+			hist: Some((99.0, 101.0)),
+			pool: Some(66.0),
+			outside: Some(100.0),
+			outside_from_feed: true,
+		};
+
+		assert_eq!(price_step_zone(100.0, &crash, &limits()), Zone::Clear);
+	}
+
+	// Guards behaviour that predates the feed: a witness within reach of the new price clears it.
+	#[test]
+	fn price_step_zone_should_be_clear_when_feed_price_confirms_and_there_is_no_pool() {
+		let v = PriceView {
+			oracle: 2_000.0,
+			hist: Some((738.0, 739.0)),
+			pool: None,
+			outside: Some(2_010.0),
+			outside_from_feed: true,
+		};
+
+		assert_eq!(price_step_zone(738.96, &v, &limits()), Zone::Clear);
 	}
 
 	fn incident(pool: Option<f64>) -> Position {
@@ -854,6 +989,18 @@ mod tests {
 	}
 
 	#[test]
+	fn uncovered_by_should_name_the_witness_that_saw_the_least_debt() {
+		let mut by_outside = rallied(None);
+		by_outside.collateral[0].price.outside = Some(10.0);
+		let mut by_pool = rallied(Some(5.0));
+		by_pool.collateral[0].price.hist = None;
+
+		assert_eq!(by_outside.uncovered_by().map(|(_, w)| w), Some("outside"));
+		assert_eq!(rallied(None).uncovered_by().map(|(_, w)| w), Some("history"));
+		assert_eq!(by_pool.uncovered_by().map(|(_, w)| w), Some("pool"));
+	}
+
+	#[test]
 	fn uncovered_should_be_positive_zero_when_account_has_no_position() {
 		let empty = Position {
 			collateral: vec![],
@@ -987,6 +1134,7 @@ mod tests {
 		assert_eq!(h.range(&SPY, 11), Some((6.0, 7.0)));
 		assert_eq!(h.range(&SPY, 13), None);
 		assert_eq!(h.last(&SPY), Some(6.0));
+		assert_eq!(h.last_sample(&SPY), Some((12, 6.0)));
 		assert_eq!(h.range(&DOT, 0), None);
 	}
 
@@ -1097,6 +1245,7 @@ mod tests {
 			flow,
 			exit: Action::Hold,
 			gain: Action::Defer,
+			outside: Action::Hold,
 		}
 	}
 
@@ -1156,10 +1305,159 @@ mod tests {
 				stake: 0.0,
 			},
 			zone: Zone::Alarming,
+			position: None,
 		};
 
 		assert_eq!(gain.rule(), "gain");
 		assert_eq!(ceilings(Action::Defer, Action::Hold).decide(&[gain]), Action::Defer);
+	}
+
+	fn quote(usd: f64, state: QuoteState) -> OutsideQuote {
+		OutsideQuote {
+			usd,
+			state,
+			age_secs: 35,
+			observed_at: Some(1_797_622_276),
+		}
+	}
+
+	#[test]
+	fn outside_zone_should_be_alarming_when_fresh_quote_is_below_collateral_oracle_by_the_margin() {
+		let q = quote(100.0, QuoteState::Fresh);
+
+		assert_eq!(
+			outside_zone(Side::Collateral, 140.0, &q, false, &limits()),
+			Zone::Alarming
+		);
+	}
+
+	#[test]
+	fn outside_zone_should_be_alarming_when_fresh_quote_is_above_debt_oracle_by_the_margin() {
+		let q = quote(100.0, QuoteState::Fresh);
+
+		assert_eq!(outside_zone(Side::Debt, 70.0, &q, false, &limits()), Zone::Alarming);
+	}
+
+	#[test]
+	fn outside_zone_should_be_alarming_when_collateral_oracle_is_exactly_at_the_margin() {
+		let q = quote(100.0, QuoteState::Fresh);
+
+		assert_eq!(
+			outside_zone(Side::Collateral, 130.0, &q, false, &limits()),
+			Zone::Alarming
+		);
+	}
+
+	#[test]
+	fn outside_zone_should_be_alarming_when_debt_oracle_is_exactly_at_the_margin() {
+		let q = quote(130.0, QuoteState::Fresh);
+
+		assert_eq!(outside_zone(Side::Debt, 100.0, &q, false, &limits()), Zone::Alarming);
+	}
+
+	#[test]
+	fn outside_zone_should_be_clear_when_difference_is_just_under_the_margin() {
+		let q = quote(100.0, QuoteState::Fresh);
+
+		assert_eq!(
+			outside_zone(Side::Collateral, 129.99, &q, false, &limits()),
+			Zone::Clear
+		);
+		assert_eq!(outside_zone(Side::Debt, 76.93, &q, false, &limits()), Zone::Clear);
+		assert_eq!(outside_zone(Side::Debt, 76.92, &q, false, &limits()), Zone::Alarming);
+	}
+
+	#[test]
+	fn outside_zone_should_be_suspicious_when_off_quote_is_degraded_and_tx_was_not_deferred() {
+		let q = quote(100.0, QuoteState::Degraded);
+
+		assert_eq!(
+			outside_zone(Side::Collateral, 140.0, &q, false, &limits()),
+			Zone::Suspicious
+		);
+		assert_eq!(outside_zone(Side::Debt, 70.0, &q, false, &limits()), Zone::Suspicious);
+	}
+
+	#[test]
+	fn outside_zone_should_be_clear_when_off_quote_is_degraded_and_tx_was_deferred_before() {
+		let q = quote(100.0, QuoteState::Degraded);
+
+		assert_eq!(outside_zone(Side::Collateral, 140.0, &q, true, &limits()), Zone::Clear);
+	}
+
+	#[test]
+	fn outside_zone_should_be_alarming_when_fresh_quote_is_off_and_tx_was_deferred_before() {
+		let q = quote(100.0, QuoteState::Fresh);
+
+		assert_eq!(
+			outside_zone(Side::Collateral, 140.0, &q, true, &limits()),
+			Zone::Alarming
+		);
+	}
+
+	#[test]
+	fn outside_zone_should_be_clear_when_oracle_is_off_in_the_borrowers_disfavour() {
+		let q = quote(100.0, QuoteState::Fresh);
+
+		assert_eq!(outside_zone(Side::Collateral, 70.0, &q, false, &limits()), Zone::Clear);
+		assert_eq!(outside_zone(Side::Debt, 140.0, &q, false, &limits()), Zone::Clear);
+	}
+
+	#[test]
+	fn outside_zone_should_be_clear_when_quote_is_missing_or_expired() {
+		for state in [QuoteState::Expired, QuoteState::Missing] {
+			let q = quote(100.0, state);
+
+			assert_eq!(outside_zone(Side::Collateral, 140.0, &q, false, &limits()), Zone::Clear);
+			assert_eq!(outside_zone(Side::Debt, 70.0, &q, false, &limits()), Zone::Clear);
+		}
+	}
+
+	fn outside(zone: Zone, state: QuoteState) -> Finding {
+		Finding::Outside {
+			user: USER,
+			reserve: DOT,
+			side: Side::Collateral,
+			amount: 10.0,
+			oracle: 140.0,
+			quote: quote(100.0, state),
+			zone,
+		}
+	}
+
+	#[test]
+	fn decide_should_cap_outside_finding_when_its_ceiling_is_flag() {
+		let c = Ceilings {
+			outside: Action::Flag,
+			..ceilings(Action::Defer, Action::Hold)
+		};
+
+		assert_eq!(c.decide(&[outside(Zone::Alarming, QuoteState::Fresh)]), Action::Flag);
+		assert_eq!(outside(Zone::Alarming, QuoteState::Fresh).rule(), "outside");
+	}
+
+	#[test]
+	fn settle_should_keep_independent_hold_when_outside_quote_is_degraded() {
+		let c = ceilings(Action::Defer, Action::Hold);
+		let health = Finding::Health {
+			user: USER,
+			health: Health {
+				oracle: 2.0,
+				hist: Some(0.1),
+				pool: Some(0.1),
+				outside: None,
+			},
+			zone: Zone::Alarming,
+			position: Position::default(),
+		};
+		let degraded = outside(Zone::Suspicious, QuoteState::Degraded);
+
+		assert_eq!(settle(c.decide(&[degraded.clone()]), None, 20, true), Action::Defer);
+		assert_eq!(
+			settle(c.decide(&[degraded.clone(), health.clone()]), None, 20, false),
+			Action::Hold
+		);
+		assert_eq!(settle(c.decide(&[degraded, health]), Some(25), 20, false), Action::Hold);
 	}
 
 	#[test]

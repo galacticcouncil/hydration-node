@@ -455,6 +455,24 @@ async fn start_node_impl(
 				shared.clone(),
 			),
 		);
+		let mainnet =
+			sp_blockchain::HeaderBackend::info(&*client).genesis_hash.0 == cerebro_guard::outside::MAINNET_GENESIS;
+		match cerebro_guard::outside::fetcher(
+			shared.config.lending.screen.ceilings.outside,
+			&shared.config.outside,
+			mainnet,
+		) {
+			Ok(Some(fetcher)) => task_manager.spawn_handle().spawn(
+				"cerebro-guard-outside",
+				Some("cerebro-guard"),
+				fetcher.run(shared.clone()),
+			),
+			Ok(None) => log::info!(
+				target: cerebro_guard::LOG_TARGET,
+				"outside prices are not fetched: the rule is off or no map applies to this chain"
+			),
+			Err(e) => log::error!(target: cerebro_guard::LOG_TARGET, "outside prices are not fetched: {e}"),
+		}
 	}
 
 	// Data provided from the ICE solver worker to RPC API.
@@ -769,7 +787,8 @@ pub async fn start_node(
 		cerebro_guard::GuardConfig::from_cli(
 			&cli.cerebro_guard_config,
 			cli.run.base.base.pool_config.tx_ban_seconds.unwrap_or(30 * 60),
-		),
+		)
+		.map_err(sc_service::Error::Other)?,
 		collator_options,
 		para_id,
 		cli.no_tx_priority_override,

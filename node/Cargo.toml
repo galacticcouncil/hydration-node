@@ -1,6 +1,6 @@
 [package]
 name = "hydradx"
-version = "15.9.5"
+version = "15.10.0"
 description = "Hydration node"
 authors = ["GalacticCouncil"]
 edition = "2021"
@@ -30,7 +30,7 @@ futures-timer = "3.0.3"
 async-trait = { workspace = true }
 hyperv14 = { package = "hyper", features = ["http2", "stream", "tcp"], version = "0.14.29", default-features = true }
 hyper-rustls = { version = "0.24.2", features = ["http1", "http2", "webpki-roots", "tokio-runtime"], default-features = false }
-tokio = { workspace = true, default-features = true }
+tokio = { workspace = true, default-features = true, features = ["sync", "time"] }
 threadpool = { version = "1.7" }
 num_cpus = { version = "1.13.1" }
 ethereum = { workspace = true }

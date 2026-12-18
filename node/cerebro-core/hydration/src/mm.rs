@@ -5,16 +5,19 @@
 use crate::balance;
 use crate::decode::{self, RawDebtLeg};
 use crate::pricing::Prices;
+use crate::quotes::{QuoteViews, Quotes, Windows};
 use crate::transport::Transport;
 use cerebro_core::accounts::{evm_account, ProtocolAccounts};
 use cerebro_core::lending::{
-	self, Action, Ceilings, Finding, Flows, GainSource, History, Leg, Limits, Position, PriceView, RootKind, Zone,
+	self, Action, Ceilings, Finding, Flows, GainSource, History, Leg, Limits, Position, PriceView, QuoteState,
+	RootKind, Side, Zone,
 };
 use cerebro_core::model::{ChainEvent, StateDelta};
 use cerebro_core::{AccountId, AssetId, EvmAddress};
 use hydradx_runtime::Runtime;
 use sp_core::{H160, H256, U256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
 
 /// `pallet_liquidation::DefaultBorrowingContract`, used while `BorrowingContract` is unset.
 const DEFAULT_POOL: EvmAddress = [
@@ -292,12 +295,13 @@ pub struct ScreenCfg {
 	pub watch_blocks: u32,
 	/// Report measurements in the clear zone as well.
 	pub report_clear: bool,
+	pub windows: Windows,
 }
 
 impl ScreenCfg {
 	pub fn any(&self) -> bool {
 		let c = &self.ceilings;
-		[c.config, c.price, c.health, c.flow, c.exit, c.gain]
+		[c.config, c.price, c.health, c.flow, c.exit, c.gain, c.outside]
 			.iter()
 			.any(|a| on(*a))
 	}
@@ -310,6 +314,7 @@ fn on(a: Action) -> bool {
 /// What [`observe`] needs from the [`Watch`], copied out so no lock is held across chain reads.
 pub struct Snapshot {
 	views: Vec<Option<PriceView>>,
+	quotes: QuoteViews,
 	prev: Vec<Option<f64>>,
 	flagged: BTreeSet<AccountId>,
 }
@@ -325,8 +330,10 @@ pub struct Watch {
 	/// The oracle's standing offset from the AMM per reserve (oracle / pool), learned slowly while
 	/// no finding is open: a thin or stale pool is then a witness of change, not of level.
 	pub basis: BTreeMap<EvmAddress, f64>,
-	/// Price from outside the chain per reserve, fetched while a finding is open.
+	/// Price from outside the chain per reserve, given by an operator while a finding is open.
 	pub outside: BTreeMap<EvmAddress, f64>,
+	/// Prices from the automatic feed.
+	pub quotes: Quotes,
 	pub flows: Flows,
 	/// Accounts under watch → last block of the watch.
 	pub flagged: BTreeMap<AccountId, u32>,
@@ -339,13 +346,26 @@ pub struct Watch {
 }
 
 impl Watch {
-	/// Each reserve's price as every witness sees it, given the oracle's answers `now`.
-	pub fn views(&self, m: &Market, now: &[Option<f64>], number: u32, cfg: &ScreenCfg) -> Vec<Option<PriceView>> {
+	/// Each reserve's price as every witness sees it, given the oracle's answers `now`. An operator's
+	/// outside price goes before the feed's, which counts only while fresh.
+	pub fn views(
+		&self,
+		m: &Market,
+		now: &[Option<f64>],
+		number: u32,
+		cfg: &ScreenCfg,
+		quotes: &QuoteViews,
+	) -> Vec<Option<PriceView>> {
 		let since = number.saturating_sub(cfg.history_window);
 		m.reserves
 			.iter()
 			.zip(now)
 			.map(|(r, p)| {
+				let manual = self.outside.get(&r.asset.0).copied();
+				let fed = quotes
+					.get(&r.asset.0)
+					.filter(|q| q.state == QuoteState::Fresh)
+					.map(|q| q.usd);
 				p.map(|oracle| PriceView {
 					oracle,
 					hist: self.history.range(&r.asset.0, since),
@@ -353,17 +373,24 @@ impl Watch {
 						.pool
 						.get(&r.asset.0)
 						.map(|p| p * self.basis.get(&r.asset.0).copied().unwrap_or(1.0)),
-					outside: self.outside.get(&r.asset.0).copied(),
+					outside: manual.or(fed),
+					outside_from_feed: manual.is_none() && fed.is_some(),
 				})
 			})
 			.collect()
 	}
 
 	/// Remember what the findings point at: an alarming one puts its accounts under watch, a price
-	/// step asks for an outside price of its reserve.
+	/// step asks for an outside price of its reserve. A mispriced reserve touches every user of it,
+	/// so an outside discrepancy alone puts no one under watch.
 	pub fn note(&mut self, findings: &[Finding], actor: Option<AccountId>, number: u32, cfg: &ScreenCfg) {
 		let until = number.saturating_add(cfg.watch_blocks);
-		if let (Zone::Alarming, Some(a)) = (lending::worst(findings), actor) {
+		let worst = findings
+			.iter()
+			.filter(|f| !matches!(f, Finding::Outside { .. }))
+			.map(Finding::zone)
+			.max();
+		if let (Some(Zone::Alarming), Some(a)) = (worst, actor) {
 			self.flagged.insert(a, until);
 		}
 		for f in findings {
@@ -392,9 +419,18 @@ impl Watch {
 		}
 	}
 
-	pub fn snapshot(&self, m: &Market, prices: &[Option<f64>], number: u32, cfg: &ScreenCfg) -> Snapshot {
+	pub fn snapshot(
+		&self,
+		m: &Market,
+		prices: &[Option<f64>],
+		number: u32,
+		cfg: &ScreenCfg,
+		clock: Instant,
+	) -> Snapshot {
+		let quotes = self.quotes.views(clock, &cfg.windows);
 		Snapshot {
-			views: self.views(m, prices, number, cfg),
+			views: self.views(m, prices, number, cfg, &quotes),
+			quotes,
 			prev: m.reserves.iter().map(|r| self.history.last(&r.asset.0)).collect(),
 			flagged: self.flagged.keys().copied().collect(),
 		}
@@ -477,12 +513,15 @@ fn price_findings(
 	}
 }
 
-/// The health and gain rules for each of `users`, from one read of the position.
+/// The health, gain and outside rules for each of `users`, from one read of the position.
+#[allow(clippy::too_many_arguments)]
 fn position_findings<T: Transport>(
 	t: &T,
 	m: &Market,
 	users: &BTreeSet<EvmAddress>,
 	views: &[Option<PriceView>],
+	quotes: &QuoteViews,
+	deferred: bool,
 	at: H256,
 	cfg: &ScreenCfg,
 	out: &mut Vec<Finding>,
@@ -494,7 +533,10 @@ fn position_findings<T: Transport>(
 		let Some(config) = user_config(t, m, H160(*user), at) else {
 			continue;
 		};
-		if !cfg.report_clear && witnesses_agree(m, config, views, tolerance) {
+		if !cfg.report_clear
+			&& witnesses_agree(m, config, views, tolerance)
+			&& !quotes_off(m, config, views, quotes, deferred, cfg)
+		{
 			continue;
 		}
 		let Some(p) = position(t, m, H160(*user), config, views, at) else {
@@ -507,21 +549,81 @@ fn position_findings<T: Transport>(
 				user: *user,
 				health,
 				zone,
+				position: p.clone(),
 			});
 		}
-		let Some(gain) = p.uncovered().filter(|_| on(cfg.ceilings.gain)) else {
+		if let Some(gain) = p.uncovered().filter(|_| on(cfg.ceilings.gain)) {
+			let zone = lending::gain_zone(&gain, &cfg.limits);
+			if zone > Zone::Clear || cfg.report_clear {
+				out.push(Finding::Gain {
+					account: evm_account(user),
+					source: GainSource::Debt,
+					gain,
+					zone,
+					position: Some(p.clone()),
+				});
+			}
+		}
+		if on(cfg.ceilings.outside) && !p.debt.is_empty() {
+			outside_findings(*user, &p, quotes, deferred, cfg, out);
+		}
+	}
+}
+
+/// Each leg of a position with debt that has a quote, against the oracle's price.
+fn outside_findings(
+	user: EvmAddress,
+	p: &Position,
+	quotes: &QuoteViews,
+	deferred: bool,
+	cfg: &ScreenCfg,
+	out: &mut Vec<Finding>,
+) {
+	let legs = p
+		.collateral
+		.iter()
+		.map(|l| (Side::Collateral, l))
+		.chain(p.debt.iter().map(|l| (Side::Debt, l)));
+	for (side, leg) in legs {
+		let Some(quote) = quotes.get(&leg.reserve) else {
 			continue;
 		};
-		let zone = lending::gain_zone(&gain, &cfg.limits);
+		let zone = lending::outside_zone(side, leg.price.oracle, quote, deferred, &cfg.limits);
 		if zone > Zone::Clear || cfg.report_clear {
-			out.push(Finding::Gain {
-				account: evm_account(user),
-				source: GainSource::Debt,
-				gain,
+			out.push(Finding::Outside {
+				user,
+				reserve: leg.reserve,
+				side,
+				amount: leg.amount,
+				oracle: leg.price.oracle,
+				quote: *quote,
 				zone,
 			});
 		}
 	}
+}
+
+/// Whether a quote puts a leg of the account off the oracle, so that its position must be read
+/// although the other witnesses agree.
+fn quotes_off(
+	m: &Market,
+	bits: U256,
+	views: &[Option<PriceView>],
+	quotes: &QuoteViews,
+	deferred: bool,
+	cfg: &ScreenCfg,
+) -> bool {
+	let borrows = (0..m.reserves.len()).any(|i| bits.bit(2 * i));
+	if !on(cfg.ceilings.outside) || !borrows {
+		return false;
+	}
+	m.reserves.iter().enumerate().any(|(i, r)| {
+		let (Some(q), Some(v)) = (quotes.get(&r.asset.0), views.get(i).copied().flatten()) else {
+			return false;
+		};
+		let off = |side| lending::outside_zone(side, v.oracle, q, deferred, &cfg.limits) > Zone::Clear;
+		(bits.bit(2 * i + 1) && off(Side::Collateral)) || (bits.bit(2 * i) && off(Side::Debt))
+	})
 }
 
 /// Accounts whose position a leg loosens: borrowers and those withdrawing collateral.
@@ -538,6 +640,10 @@ pub struct Tx<'a> {
 	pub actor: Option<AccountId>,
 	/// The oracle's answers right before the transaction, when the caller knows them.
 	pub before: Option<&'a [Option<f64>]>,
+	/// When the judgement reads the outside quotes.
+	pub clock: Instant,
+	/// Deferred before: a degraded quote no longer counts against it.
+	pub deferred: bool,
 }
 
 pub struct Screened {
@@ -564,11 +670,12 @@ pub fn screen<T: Transport>(t: &T, at: H256, m: &Market, tx: &Tx, w: &Watch, cfg
 		}
 	}
 	let users = loosened(tx.legs);
-	let positions = on(cfg.ceilings.health) || on(cfg.ceilings.gain);
+	let positions = on(cfg.ceilings.health) || on(cfg.ceilings.gain) || on(cfg.ceilings.outside);
 	let prices =
 		((on(cfg.ceilings.price) && wrote_evm) || (positions && !users.is_empty())).then(|| oracle_prices(t, m, at));
 	if let Some(now) = &prices {
-		let views = w.views(m, now, tx.number, cfg);
+		let quotes = w.quotes.views(tx.clock, &cfg.windows);
+		let views = w.views(m, now, tx.number, cfg, &quotes);
 		if on(cfg.ceilings.price) && wrote_evm {
 			let before = |i: usize| match tx.before {
 				Some(b) => b.get(i).copied().flatten(),
@@ -577,7 +684,7 @@ pub fn screen<T: Transport>(t: &T, at: H256, m: &Market, tx: &Tx, w: &Watch, cfg
 			price_findings(m, &views, before, cfg, &mut findings);
 		}
 		if positions {
-			position_findings(t, m, &users, &views, at, cfg, &mut findings);
+			position_findings(t, m, &users, &views, &quotes, tx.deferred, at, cfg, &mut findings);
 		}
 	}
 	if on(cfg.ceilings.flow) {
@@ -672,8 +779,19 @@ pub fn observe<T: Transport>(
 			}
 		}
 	}
-	if on(cfg.ceilings.health) || on(cfg.ceilings.gain) {
-		position_findings(t, m, &loosened(&legs), &snap.views, at, cfg, &mut findings);
+	if on(cfg.ceilings.health) || on(cfg.ceilings.gain) || on(cfg.ceilings.outside) {
+		// An imported block is never deferred: a degraded quote is reported as it would delay.
+		position_findings(
+			t,
+			m,
+			&loosened(&legs),
+			&snap.views,
+			&snap.quotes,
+			false,
+			at,
+			cfg,
+			&mut findings,
+		);
 	}
 
 	let amm = Prices::fetch(t, at, m.reserves.iter().filter_map(|r| r.asset_id));
@@ -700,6 +818,33 @@ fn hex(bytes: &[u8]) -> String {
 	format!("0x{}", ::hex::encode(bytes))
 }
 
+/// Where a view's outside price came from.
+fn outside_source(v: &PriceView) -> Option<&'static str> {
+	v.outside.map(|_| if v.outside_from_feed { "feed" } else { "manual" })
+}
+
+/// Each leg of a position with every witness's price, as a rule priced it.
+fn legs(p: &Position, asset: impl Fn(&EvmAddress) -> Option<AssetId>) -> serde_json::Value {
+	let leg = |side: Side, l: &Leg| {
+		serde_json::json!({
+			"side": side.as_str(),
+			"reserve": hex(&l.reserve),
+			"asset": asset(&l.reserve),
+			"amount": l.amount,
+			"oracle": l.price.oracle,
+			"hist": l.price.hist.map(|(lo, hi)| [lo, hi]),
+			"pool": l.price.pool,
+			"outside": l.price.outside,
+			"outsideSource": outside_source(&l.price),
+		})
+	};
+	p.collateral
+		.iter()
+		.map(|l| leg(Side::Collateral, l))
+		.chain(p.debt.iter().map(|l| leg(Side::Debt, l)))
+		.collect()
+}
+
 /// A finding as an audit record.
 pub fn describe(f: &Finding, m: &Market) -> serde_json::Value {
 	let asset = |reserve: &EvmAddress| {
@@ -724,13 +869,17 @@ pub fn describe(f: &Finding, m: &Market) -> serde_json::Value {
 			"hist": view.hist.map(|(lo, hi)| [lo, hi]),
 			"pool": view.pool,
 			"outside": view.outside,
+			"outsideSource": outside_source(view),
 		}),
-		Finding::Health { user, health, .. } => serde_json::json!({
+		Finding::Health {
+			user, health, position, ..
+		} => serde_json::json!({
 			"user": hex(user),
 			"oracle": health.oracle,
 			"hist": health.hist,
 			"pool": health.pool,
 			"outside": health.outside,
+			"legs": legs(position, asset),
 		}),
 		Finding::Flow {
 			reserve, user, flow, ..
@@ -744,12 +893,45 @@ pub fn describe(f: &Finding, m: &Market) -> serde_json::Value {
 		}),
 		Finding::Exit { account } => serde_json::json!({ "account": hex(account) }),
 		Finding::Gain {
-			account, source, gain, ..
+			account,
+			source,
+			gain,
+			position,
+			..
+		} => {
+			let mut v = serde_json::json!({
+				"account": hex(account),
+				"source": source.as_str(),
+				"gainUsd": gain.gain,
+				"stakeUsd": gain.stake,
+			});
+			if let Some(p) = position {
+				v["witness"] = p.uncovered_by().map(|(_, w)| w).into();
+				v["legs"] = legs(p, asset);
+			}
+			v
+		}
+		Finding::Outside {
+			user,
+			reserve,
+			side,
+			amount,
+			oracle,
+			quote,
+			..
 		} => serde_json::json!({
-			"account": hex(account),
-			"source": source.as_str(),
-			"gainUsd": gain.gain,
-			"stakeUsd": gain.stake,
+			"user": hex(user),
+			"reserve": hex(reserve),
+			"asset": asset(reserve),
+			"side": side.as_str(),
+			"amount": amount,
+			"usd": amount * oracle,
+			"oracle": oracle,
+			"outside": quote.usd,
+			"ratio": oracle / quote.usd,
+			"quoteState": quote.state.as_str(),
+			"quoteAgeSecs": quote.age_secs,
+			"providerTime": quote.observed_at,
 		}),
 	};
 	v["rule"] = f.rule().into();
@@ -794,6 +976,22 @@ pub fn brief(f: &Finding) -> String {
 			gain.stake,
 			source.as_str()
 		),
+		Finding::Outside {
+			user,
+			reserve,
+			side,
+			oracle,
+			quote,
+			..
+		} => format!(
+			"{} has {} {} at {oracle} by the oracle, {} outside ({}, {} s old)",
+			hex(user),
+			side.as_str(),
+			hex(reserve),
+			quote.usd,
+			quote.state.as_str(),
+			quote.age_secs
+		),
 	};
 	format!("{} {}: {what}", f.rule(), f.zone().as_str())
 }
@@ -801,8 +999,10 @@ pub fn brief(f: &Finding) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use cerebro_core::lending::Gain;
+	use crate::quotes::{Fetched, Receipt};
+	use cerebro_core::lending::{Gain, OutsideQuote};
 	use cerebro_core::BlockHash;
+	use std::time::Duration;
 
 	const POOL: H160 = H160(DEFAULT_POOL);
 	const SPY: H160 = H160([0x11; 20]);
@@ -866,6 +1066,7 @@ mod tests {
 		flow: Action::Defer,
 		exit: Action::Hold,
 		gain: Action::Off,
+		outside: Action::Hold,
 	};
 	const NONE: Ceilings = Ceilings {
 		config: Action::Off,
@@ -874,6 +1075,7 @@ mod tests {
 		flow: Action::Off,
 		exit: Action::Off,
 		gain: Action::Off,
+		outside: Action::Off,
 	};
 
 	fn only_gain() -> ScreenCfg {
@@ -894,6 +1096,10 @@ mod tests {
 			flow_window: 100,
 			watch_blocks: 100,
 			report_clear: false,
+			windows: Windows {
+				fresh_secs: 720,
+				max_age_secs: 1_800,
+			},
 		}
 	}
 
@@ -931,6 +1137,36 @@ mod tests {
 			&[address_word(&SPY), address_word(&USER)],
 			spy,
 		);
+	}
+
+	/// The incident's position as the rules price it, with `pool` as SPY's pool price.
+	fn incident_legs(pool: Option<f64>) -> Position {
+		Position {
+			collateral: vec![Leg {
+				reserve: SPY.0,
+				amount: 0.01,
+				threshold: 0.75,
+				price: PriceView {
+					oracle: 2_000_000_000.0,
+					hist: Some((738.96235349, 738.96235349)),
+					pool,
+					outside: None,
+					outside_from_feed: false,
+				},
+			}],
+			debt: vec![Leg {
+				reserve: USDT.0,
+				amount: 7_549_262.0,
+				threshold: 0.0,
+				price: PriceView {
+					oracle: 1.0,
+					hist: Some((1.0, 1.0)),
+					pool: None,
+					outside: None,
+					outside_from_feed: false,
+				},
+			}],
+		}
 	}
 
 	fn watch_with_history() -> Watch {
@@ -989,6 +1225,8 @@ mod tests {
 			legs: &[],
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&t, H256::zero(), &m, &tx, &watch_with_history(), &cfg());
@@ -1003,6 +1241,7 @@ mod tests {
 					hist: Some((738.96235349, 738.96235349)),
 					pool: None,
 					outside: None,
+					outside_from_feed: false,
 				},
 				zone: Zone::Alarming,
 			}]
@@ -1020,6 +1259,8 @@ mod tests {
 			legs: &[],
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&Calls::default(), H256::zero(), &m, &tx, &watch_with_history(), &cfg());
@@ -1041,11 +1282,13 @@ mod tests {
 			legs: &legs,
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&t, H256::zero(), &m, &tx, &watch_with_history(), &cfg());
 
-		let [Finding::Health { user, health, zone }] = &s.findings[..] else {
+		let [Finding::Health { user, health, zone, .. }] = &s.findings[..] else {
 			panic!("{:?}", s.findings);
 		};
 		assert_eq!((*user, *zone), (USER.0, Zone::Alarming));
@@ -1072,6 +1315,8 @@ mod tests {
 			legs: &legs,
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&t, H256::zero(), &m, &tx, &watch_with_history(), &cfg());
@@ -1118,6 +1363,8 @@ mod tests {
 			legs: &legs,
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&t, H256::zero(), &m, &tx, &w, &cfg());
@@ -1152,6 +1399,8 @@ mod tests {
 			legs: &[],
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 		let only_config = ScreenCfg {
 			ceilings: Ceilings {
@@ -1195,6 +1444,8 @@ mod tests {
 			legs: &[],
 			actor: Some(actor),
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let watched = screen(&Calls::default(), H256::zero(), &m, &tx(120, actor), &w, &cfg());
@@ -1215,6 +1466,7 @@ mod tests {
 				hist: Some((738.96235349, 738.96235349)),
 				pool: None,
 				outside: None,
+				outside_from_feed: false,
 			},
 			zone: Zone::Alarming,
 		}
@@ -1225,7 +1477,7 @@ mod tests {
 		let m = market();
 		let w = watch_with_history();
 		let prices = vec![Some(1.0), None, Some(2_000_000_000.0)];
-		let snap = w.snapshot(&m, &prices, 100, &cfg());
+		let snap = w.snapshot(&m, &prices, 100, &cfg(), Instant::now());
 
 		let o = observe(
 			&Calls::default(),
@@ -1275,7 +1527,13 @@ mod tests {
 
 		w.apply(o, &m, &cfg());
 
-		let views = w.views(&m, &[Some(1.0), None, Some(738.96235349)], 101, &cfg());
+		let views = w.views(
+			&m,
+			&[Some(1.0), None, Some(738.96235349)],
+			101,
+			&cfg(),
+			&QuoteViews::new(),
+		);
 		let pool = views[2].unwrap().pool.unwrap();
 		assert!((pool - 738.96235349).abs() < 1e-9, "{pool}");
 	}
@@ -1383,12 +1641,14 @@ mod tests {
 			legs: &legs,
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&t, H256::zero(), &m, &tx, &w, &cfg());
 
 		// The borrow didn't move the price, so only its health is found.
-		let [Finding::Health { user, health, zone }] = &s.findings[..] else {
+		let [Finding::Health { user, health, zone, .. }] = &s.findings[..] else {
 			panic!("{:?}", s.findings);
 		};
 		assert_eq!((*user, *zone), (USER.0, Zone::Alarming));
@@ -1409,6 +1669,7 @@ mod tests {
 				"hist": [738.96235349, 738.96235349],
 				"pool": null,
 				"outside": null,
+				"outsideSource": null,
 			})
 		);
 	}
@@ -1423,6 +1684,7 @@ mod tests {
 				outside: None,
 			},
 			zone,
+			position: Position::default(),
 		}
 	}
 
@@ -1465,6 +1727,8 @@ mod tests {
 			legs: &legs,
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&t, H256::zero(), &m, &tx, &watch_with_history(), &only_gain());
@@ -1479,6 +1743,7 @@ mod tests {
 					stake: 0.01 * 738.96235349,
 				},
 				zone: Zone::Alarming,
+				position: Some(incident_legs(None)),
 			}]
 		);
 	}
@@ -1498,6 +1763,8 @@ mod tests {
 			legs: &legs,
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&t, H256::zero(), &m, &tx, &w, &only_gain());
@@ -1512,6 +1779,7 @@ mod tests {
 					stake: 0.01 * 738.96235349,
 				},
 				zone: Zone::Alarming,
+				position: Some(incident_legs(Some(2_000_000_000.0))),
 			}]
 		);
 	}
@@ -1552,6 +1820,8 @@ mod tests {
 			legs: &legs,
 			actor: None,
 			before: None,
+			clock: Instant::now(),
+			deferred: false,
 		};
 
 		let s = screen(&t, H256::zero(), &m, &tx, &w, &only_gain());
@@ -1570,6 +1840,7 @@ mod tests {
 				stake: 0.0,
 			},
 			zone,
+			position: None,
 		}
 	}
 
@@ -1604,5 +1875,555 @@ mod tests {
 				"stakeUsd": 0.0,
 			})
 		);
+	}
+
+	const UTC: u64 = 1_797_622_282;
+	const ONE_SPY: u64 = 1_000_000_000_000_000_000;
+	const SPY_ORACLE: f64 = 738.96235349;
+
+	fn at(t0: Instant, secs: u64) -> Instant {
+		t0 + Duration::from_secs(secs)
+	}
+
+	/// The feed quoted SPY at `usd`, received at `t0 + secs` and observed at `observed`.
+	fn quoted(w: &mut Watch, usd: f64, observed: Option<u64>, t0: Instant, secs: u64) {
+		w.quotes.record(
+			SPY.0,
+			"spy",
+			Fetched::Price {
+				usd,
+				observed_at: observed,
+			},
+			Receipt {
+				at: at(t0, secs),
+				utc: UTC + secs,
+				block: 99,
+			},
+			&cfg().windows,
+		);
+	}
+
+	/// The user's bitmap, and what it supplies and owes in each live reserve.
+	fn holds(t: &mut Calls, m: &Market, bits: u64, spy_supplied: u64, usdt_supplied: u64, usdt_owed: u64) {
+		t.on(
+			m.pool,
+			GET_USER_CONFIGURATION,
+			&[address_word(&USER)],
+			vec![number_word(bits)],
+		);
+		let mut usdt = vec![number_word(0); 9];
+		usdt[0] = number_word(usdt_supplied);
+		usdt[2] = number_word(usdt_owed);
+		t.on(
+			m.data_provider,
+			GET_USER_RESERVE_DATA,
+			&[address_word(&USDT), address_word(&USER)],
+			usdt,
+		);
+		let mut spy = vec![number_word(0); 9];
+		spy[0] = number_word(spy_supplied);
+		t.on(
+			m.data_provider,
+			GET_USER_RESERVE_DATA,
+			&[address_word(&SPY), address_word(&USER)],
+			spy,
+		);
+	}
+
+	fn only(ceilings: Ceilings) -> ScreenCfg {
+		ScreenCfg { ceilings, ..cfg() }
+	}
+
+	fn only_outside() -> ScreenCfg {
+		only(Ceilings {
+			outside: Action::Hold,
+			..NONE
+		})
+	}
+
+	fn tx_at<'a>(delta: &'a StateDelta, legs: &'a [RawDebtLeg], clock: Instant, deferred: bool) -> Tx<'a> {
+		Tx {
+			number: 100,
+			delta,
+			legs,
+			actor: None,
+			before: None,
+			clock,
+			deferred,
+		}
+	}
+
+	fn leg(reserve: H160, amount: i128, collateral: bool) -> RawDebtLeg {
+		RawDebtLeg {
+			who: USER.0,
+			reserve,
+			amount,
+			collateral,
+		}
+	}
+
+	fn spy_off(zone: Zone, state: QuoteState, age_secs: u64, observed_at: Option<u64>) -> Finding {
+		Finding::Outside {
+			user: USER.0,
+			reserve: SPY.0,
+			side: Side::Collateral,
+			amount: 1.0,
+			oracle: SPY_ORACLE,
+			quote: OutsideQuote {
+				usd: 500.0,
+				state,
+				age_secs,
+				observed_at,
+			},
+			zone,
+		}
+	}
+
+	/// 1 SPY supplied as collateral and 500 USDT owed, at the oracle's usual prices.
+	fn spy_borrower() -> (Calls, Market) {
+		let (mut t, m) = (Calls::default(), market());
+		prices(&mut t, &m, 100_000_000, 73_896_235_349);
+		holds(&mut t, &m, 0b10_00_01, ONE_SPY, 0, 500_000_000);
+		(t, m)
+	}
+
+	fn screened(
+		t: &Calls,
+		m: &Market,
+		w: &Watch,
+		legs: &[RawDebtLeg],
+		clock: Instant,
+		cfg: &ScreenCfg,
+	) -> Vec<Finding> {
+		let delta = StateDelta::default();
+		screen(t, H256::zero(), m, &tx_at(&delta, legs, clock, false), w, cfg).findings
+	}
+
+	#[test]
+	fn views_should_carry_outside_price_when_quote_is_fresh() {
+		let (m, t0) = (market(), Instant::now());
+		let mut w = watch_with_history();
+		quoted(&mut w, 726.3, Some(UTC - 6), t0, 0);
+
+		let quotes = w.quotes.views(at(t0, 30), &cfg().windows);
+		let views = w.views(&m, &[Some(1.0), None, Some(728.86)], 100, &cfg(), &quotes);
+
+		assert_eq!(
+			views[2].map(|v| (v.outside, v.outside_from_feed)),
+			Some((Some(726.3), true))
+		);
+		assert_eq!(views[0].map(|v| (v.outside, v.outside_from_feed)), Some((None, false)));
+	}
+
+	#[test]
+	fn views_should_omit_outside_price_when_quote_is_degraded() {
+		let (m, t0) = (market(), Instant::now());
+		let mut w = watch_with_history();
+		quoted(&mut w, 726.3, None, t0, 0);
+
+		let quotes = w.quotes.views(at(t0, 30), &cfg().windows);
+		let views = w.views(&m, &[Some(1.0), None, Some(728.86)], 100, &cfg(), &quotes);
+
+		assert_eq!(quotes.get(&SPY.0).map(|q| q.state), Some(QuoteState::Degraded));
+		assert_eq!(views[2].map(|v| (v.outside, v.outside_from_feed)), Some((None, false)));
+	}
+
+	#[test]
+	fn views_should_prefer_manual_price_when_both_exist() {
+		let (m, t0) = (market(), Instant::now());
+		let mut w = watch_with_history();
+		quoted(&mut w, 726.3, Some(UTC - 6), t0, 0);
+		w.outside.insert(SPY.0, 700.0);
+
+		let quotes = w.quotes.views(at(t0, 30), &cfg().windows);
+		let views = w.views(&m, &[Some(1.0), None, Some(728.86)], 100, &cfg(), &quotes);
+
+		assert_eq!(
+			views[2].map(|v| (v.outside, v.outside_from_feed)),
+			Some((Some(700.0), false))
+		);
+	}
+
+	#[test]
+	fn outside_rule_should_run_when_health_and_gain_rules_are_off() {
+		let (t, m) = spy_borrower();
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		quoted(&mut w, 500.0, Some(UTC - 5), t0, 0);
+
+		let findings = screened(&t, &m, &w, &[borrow(500_000_000)], at(t0, 30), &only_outside());
+
+		assert_eq!(
+			findings,
+			vec![spy_off(Zone::Alarming, QuoteState::Fresh, 35, Some(UTC - 5))]
+		);
+		assert_eq!(only_outside().ceilings.decide(&findings), Action::Hold);
+	}
+
+	#[test]
+	fn outside_rule_should_ignore_manual_price_when_no_coingecko_quote_exists() {
+		let (t, m) = spy_borrower();
+		let mut w = watch_with_history();
+		w.outside.insert(SPY.0, 500.0);
+
+		let findings = screened(&t, &m, &w, &[borrow(500_000_000)], Instant::now(), &only_outside());
+
+		assert_eq!(findings, vec![]);
+		// The manual price disagrees, so the position was read: the batch, the bitmap, both reserves.
+		assert_eq!(t.1.get(), 4);
+	}
+
+	#[test]
+	fn outside_rule_should_not_judge_withdrawal_when_position_has_no_debt() {
+		let (mut t, m) = (Calls::default(), market());
+		prices(&mut t, &m, 100_000_000, 73_896_235_349);
+		holds(&mut t, &m, 0b10_00_00, ONE_SPY, 0, 0);
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		quoted(&mut w, 500.0, Some(UTC), t0, 0);
+
+		let findings = screened(&t, &m, &w, &[leg(SPY, 1_000, true)], t0, &only_outside());
+
+		assert_eq!(findings, vec![]);
+	}
+
+	#[test]
+	fn outside_rule_should_not_judge_withdrawal_when_debt_was_repaid_in_the_same_transaction() {
+		let (mut t, m) = (Calls::default(), market());
+		prices(&mut t, &m, 100_000_000, 73_896_235_349);
+		holds(&mut t, &m, 0b10_00_01, ONE_SPY, 0, 0);
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		quoted(&mut w, 500.0, Some(UTC), t0, 0);
+		let legs = [leg(USDT, -500_000_000, false), leg(SPY, 1_000, true)];
+
+		let findings = screened(&t, &m, &w, &legs, t0, &only_outside());
+
+		assert_eq!(findings, vec![]);
+		// The bitmap still shows a borrow, so the position was read and found without debt.
+		assert_eq!(t.1.get(), 4);
+	}
+
+	#[test]
+	fn outside_rule_should_not_judge_repayment_deposit_or_liquidation() {
+		let (t, m) = spy_borrower();
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		quoted(&mut w, 500.0, Some(UTC), t0, 0);
+		let repay_and_deposit = [leg(USDT, -500_000_000, false), leg(SPY, -1_000, true)];
+
+		let repaid = screened(&t, &m, &w, &repay_and_deposit, t0, &only_outside());
+		let liquidated = screened(&t, &m, &w, &[], t0, &only_outside());
+
+		assert_eq!((repaid, liquidated), (vec![], vec![]));
+		assert_eq!(t.1.get(), 0);
+	}
+
+	#[test]
+	fn outside_rule_should_judge_mapped_leg_when_another_collateral_leg_has_no_quote() {
+		let (mut t, m) = (Calls::default(), market());
+		prices(&mut t, &m, 100_000_000, 73_896_235_349);
+		// USDT borrowed and supplied as collateral, SPY supplied as collateral.
+		holds(&mut t, &m, 0b10_00_11, ONE_SPY, 100_000_000, 500_000_000);
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		quoted(&mut w, 500.0, Some(UTC), t0, 0);
+
+		let findings = screened(&t, &m, &w, &[borrow(500_000_000)], t0, &only_outside());
+
+		assert_eq!(findings, vec![spy_off(Zone::Alarming, QuoteState::Fresh, 0, Some(UTC))]);
+	}
+
+	#[test]
+	fn position_findings_should_read_position_once_when_degraded_quote_is_off() {
+		let (t, m) = spy_borrower();
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		quoted(&mut w, 500.0, None, t0, 0);
+
+		let findings = screened(&t, &m, &w, &[borrow(500_000_000)], at(t0, 12), &only_outside());
+
+		assert_eq!(
+			findings,
+			vec![spy_off(Zone::Suspicious, QuoteState::Degraded, 12, None)]
+		);
+		assert_eq!(t.1.get(), 4);
+	}
+
+	#[test]
+	fn health_and_gain_should_not_see_quote_when_it_is_degraded() {
+		let (t, m) = spy_borrower();
+		let t0 = Instant::now();
+		let health_and_gain = only(Ceilings {
+			health: Action::Hold,
+			gain: Action::Hold,
+			..NONE
+		});
+		let mut degraded = watch_with_history();
+		quoted(&mut degraded, 554.2217651175, None, t0, 0);
+		let mut fresh = watch_with_history();
+		quoted(&mut fresh, 554.2217651175, Some(UTC), t0, 0);
+
+		let unseen = screened(&t, &m, &degraded, &[borrow(500_000_000)], t0, &health_and_gain);
+		let seen = screened(&t, &m, &fresh, &[borrow(500_000_000)], t0, &health_and_gain);
+
+		assert_eq!(unseen, vec![]);
+		let [Finding::Health { health, zone, .. }] = &seen[..] else {
+			panic!("{seen:?}");
+		};
+		assert_eq!(*zone, Zone::Suspicious);
+		assert!((health.outside.unwrap() - 0.83133265).abs() < 1e-6, "{health:?}");
+	}
+
+	#[test]
+	fn note_should_not_flag_account_when_outside_finding_is_the_only_alarm() {
+		let mut w = Watch::default();
+
+		w.note(
+			&[spy_off(Zone::Alarming, QuoteState::Fresh, 35, Some(UTC))],
+			Some([7; 32]),
+			100,
+			&cfg(),
+		);
+
+		assert_eq!(w.flagged, BTreeMap::new());
+		assert_eq!(w.wanted, BTreeMap::new());
+	}
+
+	#[test]
+	fn note_should_flag_account_when_another_rule_is_alarming_too() {
+		let mut w = Watch::default();
+
+		w.note(
+			&[
+				spy_off(Zone::Alarming, QuoteState::Fresh, 35, Some(UTC)),
+				health_finding(Zone::Alarming),
+			],
+			Some([7; 32]),
+			100,
+			&cfg(),
+		);
+
+		assert_eq!(w.flagged, BTreeMap::from([([7; 32], 200), (evm_account(&USER.0), 200)]));
+	}
+
+	// Guards behaviour that predates the feed: without a quote every rule decides as before.
+	#[test]
+	fn screen_should_decide_as_before_when_no_reserve_has_a_quote() {
+		let (mut t, m) = (Calls::default(), market());
+		prices(&mut t, &m, 100_000_000, 200_000_000_000_000_000);
+		incident_position(&mut t, &m);
+
+		let findings = screened(
+			&t,
+			&m,
+			&watch_with_history(),
+			&[borrow(7_549_262_000_000)],
+			Instant::now(),
+			&cfg(),
+		);
+
+		assert_eq!(findings.iter().map(Finding::rule).collect::<Vec<_>>(), vec!["health"]);
+		assert_eq!(cfg().ceilings.decide(&findings), Action::Hold);
+	}
+
+	/// Judge the SPY borrower's borrow with the outside rule at hold, `age` blocks after it was
+	/// first deferred, as the guard settles it.
+	fn judge(
+		t: &Calls,
+		m: &Market,
+		w: &Watch,
+		clock: Instant,
+		age: Option<u32>,
+		expiry_holds: bool,
+	) -> (Vec<Finding>, Action) {
+		let delta = StateDelta::default();
+		let legs = [borrow(500_000_000)];
+		let cfg = only_outside();
+		let s = screen(t, H256::zero(), m, &tx_at(&delta, &legs, clock, age.is_some()), w, &cfg);
+		let action = lending::settle(cfg.ceilings.decide(&s.findings), age, 20, expiry_holds);
+		(s.findings, action)
+	}
+
+	fn deferred_on_degraded_quote() -> (Calls, Market, Watch, Instant) {
+		let (t, m) = spy_borrower();
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		quoted(&mut w, 500.0, None, t0, 0);
+		let (findings, first) = judge(&t, &m, &w, at(t0, 10), None, false);
+		assert_eq!(
+			findings,
+			vec![spy_off(Zone::Suspicious, QuoteState::Degraded, 10, None)]
+		);
+		assert_eq!(first, Action::Defer);
+		(t, m, w, t0)
+	}
+
+	#[test]
+	fn deferred_tx_should_be_held_when_refetched_quote_is_fresh_and_still_off() {
+		let (t, m, mut w, t0) = deferred_on_degraded_quote();
+		quoted(&mut w, 500.0, Some(UTC + 10), t0, 15);
+
+		let (findings, second) = judge(&t, &m, &w, at(t0, 28), Some(3), false);
+
+		assert_eq!(
+			findings,
+			vec![spy_off(Zone::Alarming, QuoteState::Fresh, 18, Some(UTC + 10))]
+		);
+		assert_eq!(second, Action::Hold);
+	}
+
+	#[test]
+	fn deferred_tx_should_pass_this_rule_when_refetched_quote_is_within_the_margin() {
+		let (t, m, mut w, t0) = deferred_on_degraded_quote();
+		quoted(&mut w, 726.3, Some(UTC + 10), t0, 15);
+
+		let (findings, second) = judge(&t, &m, &w, at(t0, 28), Some(3), false);
+
+		assert_eq!((findings, second), (vec![], Action::Off));
+	}
+
+	#[test]
+	fn deferred_tx_should_be_judged_without_outside_price_when_quote_is_still_degraded() {
+		let (t, m, mut w, t0) = deferred_on_degraded_quote();
+		w.quotes.record(
+			SPY.0,
+			"spy",
+			Fetched::Failed,
+			Receipt {
+				at: at(t0, 15),
+				utc: UTC + 15,
+				block: 101,
+			},
+			&cfg().windows,
+		);
+
+		let (findings, second) = judge(&t, &m, &w, at(t0, 28), Some(3), false);
+
+		assert_eq!((findings, second), (vec![], Action::Off));
+	}
+
+	#[test]
+	fn deferred_tx_should_be_judged_without_outside_price_when_refetch_has_not_finished() {
+		let (t, m, w, t0) = deferred_on_degraded_quote();
+
+		let (findings, second) = judge(&t, &m, &w, at(t0, 18), Some(3), false);
+
+		assert_eq!((findings, second), (vec![], Action::Off));
+	}
+
+	#[test]
+	fn degraded_quote_should_not_hold_when_defer_expiry_holds_is_set() {
+		let (t, m) = spy_borrower();
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		quoted(&mut w, 500.0, None, t0, 0);
+
+		let (_, first) = judge(&t, &m, &w, at(t0, 10), None, true);
+		let (_, expired) = judge(&t, &m, &w, at(t0, 130), Some(20), true);
+
+		assert_eq!((first, expired), (Action::Defer, Action::Off));
+	}
+
+	#[test]
+	fn refetch_should_not_be_signalled_when_provider_has_no_timestamps() {
+		let (t, m) = spy_borrower();
+		let t0 = Instant::now();
+		let mut w = watch_with_history();
+		for round in 0..3 {
+			quoted(&mut w, 500.0, None, t0, round * 600);
+			w.quotes.end_round(true, false);
+		}
+
+		let (findings, action) = judge(&t, &m, &w, at(t0, 1_210), None, false);
+
+		assert!(w.quotes.is_off());
+		assert_eq!((findings, action), (vec![], Action::Off));
+	}
+
+	#[test]
+	fn describe_should_name_side_prices_and_quote_when_finding_is_outside() {
+		assert_eq!(
+			describe(&spy_off(Zone::Alarming, QuoteState::Fresh, 35, Some(UTC)), &market()),
+			serde_json::json!({
+				"rule": "outside",
+				"zone": "alarming",
+				"user": format!("0x{}", "99".repeat(20)),
+				"reserve": format!("0x{}", "11".repeat(20)),
+				"asset": null,
+				"side": "collateral",
+				"amount": 1.0,
+				"usd": SPY_ORACLE,
+				"oracle": SPY_ORACLE,
+				"outside": 500.0,
+				"ratio": SPY_ORACLE / 500.0,
+				"quoteState": "fresh",
+				"quoteAgeSecs": 35,
+				"providerTime": UTC,
+			})
+		);
+	}
+
+	#[test]
+	fn describe_should_name_witness_and_priced_legs_when_finding_is_an_uncovered_debt() {
+		let gain = Finding::Gain {
+			account: evm_account(&USER.0),
+			source: GainSource::Debt,
+			gain: Gain {
+				gain: 7_549_262.0 - 0.01 * 738.96235349,
+				stake: 0.01 * 738.96235349,
+			},
+			zone: Zone::Alarming,
+			position: Some(incident_legs(None)),
+		};
+
+		let v = describe(&gain, &market());
+
+		assert_eq!(v["witness"], "history");
+		assert_eq!(
+			v["legs"],
+			serde_json::json!([
+				{
+					"side": "collateral",
+					"reserve": format!("0x{}", "11".repeat(20)),
+					"asset": null,
+					"amount": 0.01,
+					"oracle": 2_000_000_000.0,
+					"hist": [738.96235349, 738.96235349],
+					"pool": null,
+					"outside": null,
+					"outsideSource": null,
+				},
+				{
+					"side": "debt",
+					"reserve": format!("0x{}", "22".repeat(20)),
+					"asset": null,
+					"amount": 7_549_262.0,
+					"oracle": 1.0,
+					"hist": [1.0, 1.0],
+					"pool": null,
+					"outside": null,
+					"outsideSource": null,
+				},
+			])
+		);
+	}
+
+	#[test]
+	fn describe_should_name_the_feed_as_source_when_price_step_used_its_quote() {
+		let step = Finding::PriceStep {
+			reserve: SPY.0,
+			prev: 700.0,
+			view: PriceView {
+				oracle: 728.86,
+				hist: None,
+				pool: None,
+				outside: Some(726.3),
+				outside_from_feed: true,
+			},
+			zone: Zone::Clear,
+		};
+
+		assert_eq!(describe(&step, &market())["outsideSource"], "feed");
 	}
 }

@@ -1,6 +1,6 @@
 [package]
 name = "cerebro-hydration"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Hydration chain adapter: runtime-event decode, storage plumbing, reader-trait impls"
