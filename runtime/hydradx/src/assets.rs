@@ -130,11 +130,23 @@ impl MutationHooks<AccountId, AssetId, Balance> for CurrencyHooks {
 	type OnDust = Duster;
 	type OnSlash = ();
 	type PreDeposit = BannedAssetCheck;
-	type PostDeposit = pallet_circuit_breaker::fuses::issuance::IssuanceIncreaseFuse<Runtime>;
+	type PostDeposit = IssuanceIncreaseHook;
 	type PreTransfer = BannedAssetCheck;
 	type PostTransfer = ();
 	type OnNewTokenAccount = AddTxAssetOnAccount<Runtime>;
 	type OnKilledTokenAccount = RemoveTxAssetOnKilled<Runtime>;
+}
+
+/// Applies issuance accounting to real token deposits while ignoring custody receipts.
+pub struct IssuanceIncreaseHook;
+impl OnDeposit<AccountId, AssetId, Balance> for IssuanceIncreaseHook {
+	fn on_deposit(asset: AssetId, who: &AccountId, amount: Balance) -> DispatchResult {
+		if <AssetRegistry as hydradx_traits::BoundErc20>::contract_address(asset).is_some() {
+			return Ok(());
+		}
+
+		pallet_circuit_breaker::fuses::issuance::IssuanceIncreaseFuse::<Runtime>::on_deposit(asset, who, amount)
+	}
 }
 
 parameter_types! {
@@ -256,6 +268,7 @@ impl pallet_currencies::Config for Runtime {
 	type GetNativeCurrencyId = NativeAssetId;
 	type RegistryInspect = AssetRegistry;
 	type EgressHandler = circuit_breaker::WithdrawLimitHandler;
+	type BoundErc20DepositHandler = pallet_circuit_breaker::fuses::issuance::NonIssuanceDepositFuse<Runtime>;
 	type BoundErc20TransferMaxWeight = BoundErc20TransferMaxWeight;
 	type WeightInfo = weights::pallet_currencies::HydraWeight<Runtime>;
 }

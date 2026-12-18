@@ -1,19 +1,63 @@
 use crate::assert_reserved_balance;
+use crate::erc20::{bind_erc20, deploy_token_contract};
 use crate::polkadot_test_net::*;
 use frame_support::pallet_prelude::Pays;
 use frame_support::storage::with_transaction;
+use frame_support::traits::ExistenceRequirement;
 use frame_support::{assert_noop, assert_ok};
 use frame_system::RawOrigin;
+use hydradx_runtime::evm::Erc20Currency;
 use hydradx_runtime::Router;
 use hydradx_runtime::RuntimeOrigin;
-use hydradx_runtime::{AssetRegistry, CircuitBreaker, Currencies, Omnipool};
+use hydradx_runtime::{AssetRegistry, CircuitBreaker, Currencies, DepositCircuitBreakerNamedReserveId, Omnipool};
 use orml_traits::MultiCurrency;
-use orml_traits::MultiReservableCurrency;
+use orml_traits::{MultiReservableCurrency, NamedMultiReservableCurrency};
 use primitives::constants::time::DAYS;
 use primitives::{AssetId, Balance};
 use sp_runtime::Permill;
 use sp_runtime::TransactionOutcome;
 use xcm_emulator::TestExt;
+
+#[test]
+fn contract_bound_deposit_should_lock_accumulated_excess_when_split_deposits_cross_limit() {
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		let contract = deploy_token_contract();
+		let asset = bind_erc20(contract);
+		let source: hydradx_runtime::AccountId = ALICE.into();
+		let beneficiary: hydradx_runtime::AccountId = BOB.into();
+		let limit = 100;
+		let first_deposit = 60;
+		let second_deposit = 250;
+		let total_deposit = first_deposit + second_deposit;
+		let issuance_before = Currencies::total_issuance(asset);
+
+		update_deposit_limit(asset, limit).unwrap();
+		assert_ok!(Erc20Currency::<hydradx_runtime::Runtime>::withdraw(
+			contract,
+			&source,
+			total_deposit,
+			ExistenceRequirement::AllowDeath
+		));
+
+		assert_ok!(Currencies::deposit(asset, &beneficiary, first_deposit));
+		assert_eq!(CircuitBreaker::non_issuance_deposit_amount(asset), first_deposit);
+
+		assert_ok!(Currencies::deposit(asset, &beneficiary, second_deposit));
+
+		assert_eq!(Currencies::free_balance(asset, &beneficiary), limit);
+		assert_eq!(
+			Currencies::reserved_balance_named(&DepositCircuitBreakerNamedReserveId::get(), asset, &beneficiary),
+			total_deposit - limit
+		);
+		assert_eq!(Currencies::total_issuance(asset), issuance_before);
+		assert_eq!(CircuitBreaker::non_issuance_deposit_amount(asset), 0);
+		assert!(matches!(
+			CircuitBreaker::asset_lockdown_state(asset),
+			Some(pallet_circuit_breaker::types::LockdownStatus::Locked(_))
+		));
+	});
+}
 
 #[test]
 fn circuit_breaker_triggered_when_reaches_limit_in_first_run() {

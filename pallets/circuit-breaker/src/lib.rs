@@ -313,6 +313,11 @@ pub mod pallet {
 	pub type AssetLockdownState<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::AssetId, LockdownStatus<BlockNumberFor<T>, T::Balance>, OptionQuery>;
 
+	/// Deposits in the current limit period that do not change an asset's total issuance.
+	#[pallet::storage]
+	#[pallet::getter(fn non_issuance_deposit_amount)]
+	pub type NonIssuanceDepositAmount<T: Config> = StorageMap<_, Blake2_128Concat, T::AssetId, T::Balance, ValueQuery>;
+
 	/// Default maximum remove liquidity limit per block
 	#[pallet::type_value]
 	pub fn DefaultRemoveLiquidityLimit<T: Config>() -> Option<(u32, u32)> {
@@ -1072,6 +1077,7 @@ impl<T: Config> Pallet<T> {
 	pub(crate) fn do_reset_deposit_limits(asset_id: T::AssetId, extra_amount: T::Balance) -> DispatchResult {
 		let asset_issuance =
 			<T::DepositLimiter as AssetDepositLimiter<T::AccountId, T::AssetId, T::Balance>>::Issuance::get(&asset_id);
+		NonIssuanceDepositAmount::<T>::remove(asset_id);
 
 		AssetLockdownState::<T>::insert(
 			asset_id,
@@ -1085,6 +1091,7 @@ impl<T: Config> Pallet<T> {
 	}
 
 	pub(crate) fn do_lockdown_asset(asset_id: T::AssetId, until: BlockNumberFor<T>) -> DispatchResult {
+		NonIssuanceDepositAmount::<T>::remove(asset_id);
 		AssetLockdownState::<T>::insert(asset_id, LockdownStatus::Locked(until));
 		<T::DepositLimiter as AssetDepositLimiter<T::AccountId, T::AssetId, T::Balance>>::OnLimitReached::happened(
 			&(asset_id),
