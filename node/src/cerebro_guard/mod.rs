@@ -394,6 +394,8 @@ pub struct Shared {
 	pub best: AtomicU32,
 	/// Wakes the outside-price task for a refetch.
 	pub refetch: tokio::sync::Notify,
+	/// Ids the outside-price task found for reserves its map lacks. Never locked with the watch held.
+	pub outside_auto: Mutex<outside::Map>,
 	metrics: Option<Metrics>,
 	shadow: Option<JsonlWriter>,
 	audit: Option<JsonlWriter>,
@@ -433,6 +435,7 @@ impl Shared {
 			stats: Mutex::new(Stats::default()),
 			best: AtomicU32::new(0),
 			refetch: tokio::sync::Notify::new(),
+			outside_auto: Mutex::new(outside::Map::new()),
 			metrics,
 			shadow: open("shadow.jsonl"),
 			audit: open("audit.jsonl"),

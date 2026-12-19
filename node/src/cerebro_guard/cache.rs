@@ -3,8 +3,9 @@
 //! being built, so it costs nothing in the proof.
 
 use cerebro_core::accounts::ProtocolAccounts;
-use cerebro_core::AssetId;
+use cerebro_core::{AssetId, EvmAddress};
 use cerebro_hydration::mm::{self, Market};
+use cerebro_hydration::origin::{self, Origin};
 use cerebro_hydration::{accounts, balance, Transport};
 use sp_core::{H160, H256};
 use std::collections::{BTreeMap, HashMap};
@@ -17,6 +18,8 @@ pub struct Caches {
 	pub atoken_of: BTreeMap<AssetId, AssetId>,
 	/// `None` when the money market could not be read: the lending rules then don't run.
 	pub market: Option<Market>,
+	/// Where the market's reserves from other chains are bridged from.
+	pub origins: BTreeMap<EvmAddress, Origin>,
 	pub loaded_at: u32,
 }
 
@@ -27,11 +30,20 @@ pub fn load<T: Transport>(t: &T, at: H256, number: u32) -> Result<Caches, String
 	let market = mm::load(t, &contracts, at)
 		.map_err(|e| log::warn!(target: super::LOG_TARGET, "lending rules are off: {e}"))
 		.ok();
+	let origins = market.as_ref().map_or_else(BTreeMap::new, |m| {
+		let assets: Vec<(EvmAddress, AssetId)> = m
+			.reserves
+			.iter()
+			.filter_map(|r| Some((r.asset.0, r.asset_id?)))
+			.collect();
+		origin::origins(t, &assets, at)
+	});
 	Ok(Caches {
 		protocol,
 		contracts,
 		atoken_of,
 		market,
+		origins,
 		loaded_at: number,
 	})
 }
@@ -72,6 +84,7 @@ mod tests {
 			contracts: HashMap::new(),
 			atoken_of: BTreeMap::new(),
 			market: None,
+			origins: BTreeMap::new(),
 			loaded_at,
 		}
 	}

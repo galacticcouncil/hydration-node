@@ -57,6 +57,7 @@ pepl-worker-support = { workspace = true }
 cerebro-core = { workspace = true }
 cerebro-hydration = { workspace = true }
 hex = { workspace = true, features = ["std"] }
+bs58 = { workspace = true, features = ["alloc"] }
 
 # Substrate dependencies
 frame-benchmarking = { workspace = true }

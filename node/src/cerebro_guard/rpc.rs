@@ -252,6 +252,7 @@ impl CerebroGuardRpcImpl {
 		let market = caches.as_ref().and_then(|c| c.market.as_ref());
 		let (_, best) = self.pool.best();
 		let deferred = lock(&self.shared.deferrals).len();
+		let automatic = lock(&self.shared.outside_auto).clone();
 		let w = lock(&self.shared.watch);
 		let since = best.saturating_sub(cfg.screen.history_window);
 		let feed = (cfg.screen.ceilings.outside != Action::Off).then_some(self.shared.config.outside.feed.as_str());
@@ -293,6 +294,7 @@ impl CerebroGuardRpcImpl {
 			"outside": w.outside.iter().map(|(k, v)| (shadow::hex(k), *v)).collect::<BTreeMap<_, _>>(),
 			"feed": feed,
 			"feedSwitchedOff": w.quotes.is_off(),
+			"automatic": automatic.iter().map(|(k, v)| (shadow::hex(k), v.clone())).collect::<BTreeMap<_, _>>(),
 			"flagged": w.flagged.iter().map(|(k, v)| (shadow::hex(k), *v)).collect::<BTreeMap<_, _>>(),
 			"reserves": market.map(|m| m.reserves.iter().map(|r| {
 				let (quote, source) = quote(&r.asset.0);
@@ -603,6 +605,7 @@ mod tests {
 				contracts: Default::default(),
 				atoken_of: Default::default(),
 				market: Some(market),
+				origins: Default::default(),
 				loaded_at: 0,
 			}))
 			.unwrap();
@@ -671,6 +674,19 @@ mod tests {
 		assert_eq!(
 			reserves[4]["quote"],
 			serde_json::json!({ "id": "spdr", "state": "missing", "lastFetchOk": false, "failures": 2 })
+		);
+	}
+
+	#[test]
+	fn lending_should_list_ids_found_for_reserves_the_map_lacks() {
+		let mut lending = super::super::lending::LendingConfig::off();
+		lending.screen.ceilings.outside = Action::Hold;
+		let (rpc, shared) = rpc_with(GuardMode::Hold, lending);
+		super::super::lock(&shared.outside_auto).insert([19; 20], "wrapped-bitcoin".into());
+
+		assert_eq!(
+			rpc.lending()["automatic"],
+			serde_json::json!({ "0x1313131313131313131313131313131313131313": "wrapped-bitcoin" })
 		);
 	}
 }

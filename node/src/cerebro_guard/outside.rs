@@ -5,8 +5,9 @@
 pub mod coingecko;
 
 use super::{lock, Shared, LOG_TARGET};
-use cerebro_core::lending::{Action, History, QuoteState};
+use cerebro_core::lending::{spread, Action, History, QuoteState};
 use cerebro_core::EvmAddress;
+use cerebro_hydration::origin::Origin;
 use cerebro_hydration::quotes::{usable_time, Fetched, Quotes, Receipt, Recorded, Switch, Windows, UNTIMED_ROUNDS};
 use futures::FutureExt;
 use hyperv14 as hyper;
@@ -39,6 +40,15 @@ pub trait Feed: Send + Sync {
 	fn requests(&self, ids: &[&str]) -> Vec<Request>;
 	/// The observations in one response body. Entries it cannot use are left out.
 	fn parse(&self, body: &[u8]) -> Result<Vec<Observation>, String>;
+	/// The request that finds a token by where it is bridged from. `None` when this provider can't
+	/// look it up by that.
+	fn lookup(&self, _origin: &Origin) -> Option<Request> {
+		None
+	}
+	/// The asset a lookup found, with its price now.
+	fn parse_lookup(&self, _body: &[u8]) -> Result<Observation, String> {
+		Err(format!("{} has no lookup", self.name()))
+	}
 }
 
 type Build = fn() -> Box<dyn Feed>;
@@ -100,6 +110,8 @@ pub struct OutsideConfig {
 	pub interval: Duration,
 	/// Shortest gap between refetches; the feed's own when unset.
 	pub refetch: Option<Duration>,
+	/// Look up ids for reserves the map lacks.
+	pub automap: bool,
 }
 
 impl Default for OutsideConfig {
@@ -109,6 +121,7 @@ impl Default for OutsideConfig {
 			map: None,
 			interval: Duration::from_secs(600),
 			refetch: None,
+			automap: true,
 		}
 	}
 }
@@ -122,6 +135,33 @@ pub struct Fetcher {
 	gap: Duration,
 	/// Mapped reserves whose quote had expired at the last round.
 	expired: usize,
+	automap: bool,
+	/// Reserves the map lacks → when a lookup last came to nothing.
+	tried: BTreeMap<EvmAddress, Instant>,
+}
+
+/// A reserve the map lacks is looked up again this long after a lookup came to nothing.
+const LOOKUP_RETRY: Duration = Duration::from_secs(3_600);
+/// A looked-up id is taken only when its price is within this ratio of the oracle's.
+const LOOKUP_AGREE: f64 = 1.1;
+
+/// What a lookup of a reserve the map lacks came to.
+#[derive(Debug, PartialEq)]
+pub enum Found {
+	Taken {
+		id: String,
+		usd: f64,
+		oracle: f64,
+	},
+	/// The feed's price is too far from the oracle's to trust the id.
+	Far {
+		id: String,
+		usd: f64,
+		oracle: f64,
+	},
+	/// The feed can't look up a token from where this one comes from.
+	Unsupported,
+	Failed(String),
 }
 
 /// The task, or `None` when it has nothing to do: the rule is off, or no map applies to this chain.
@@ -143,6 +183,8 @@ pub fn fetcher(ceiling: Action, cfg: &OutsideConfig, mainnet: bool) -> Result<Op
 		interval: cfg.interval,
 		gap,
 		expired: 0,
+		automap: cfg.automap,
+		tried: BTreeMap::new(),
 	}))
 }
 
@@ -383,7 +425,7 @@ type Client = hyper::Client<hyper_rustls::HttpsConnector<hyper::client::HttpConn
 
 /// Longest wait for one answer, body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
-/// Largest answer read; a price batch is a few kilobytes.
+/// Largest answer read: a price batch is a few kilobytes, a lookup about a hundred.
 const BODY_CAP: usize = 1 << 20;
 
 fn client() -> Client {
@@ -447,10 +489,12 @@ fn unix_now() -> u64 {
 
 impl Fetcher {
 	/// Take a reread map, or keep the last good one. Quotes of changed or removed entries go.
-	fn remap(&mut self, read: Result<Map, String>, quotes: &mut Quotes) {
+	/// Ids found for reserves the new map names give way to it.
+	fn remap(&mut self, read: Result<Map, String>, auto: &mut Map, quotes: &mut Quotes) {
 		match read {
 			Ok(map) if map != self.map => {
-				quotes.retain(|reserve, id| map.get(reserve).is_some_and(|m| m == id));
+				auto.retain(|reserve, _| !map.contains_key(reserve));
+				quotes.retain(|reserve, id| map.get(reserve).or(auto.get(reserve)).is_some_and(|m| m == id));
 				log::info!(target: LOG_TARGET, "outside prices: map reloaded, {} reserves", map.len());
 				if map.is_empty() {
 					log::warn!(target: LOG_TARGET, "outside prices: no reserve is mapped");
@@ -468,9 +512,10 @@ impl Fetcher {
 		let mut schedule = Schedule::new(Instant::now(), self.interval, self.gap);
 		log::info!(
 			target: LOG_TARGET,
-			"outside prices from {}: {} reserves mapped, a round every {} s, refetches at most every {} s",
+			"outside prices from {}: {} reserves mapped, {}, a round every {} s, refetches at most every {} s",
 			self.feed.name(),
 			self.map.len(),
+			if self.automap { "others looked up" } else { "no others" },
 			self.interval.as_secs(),
 			self.gap.as_secs(),
 		);
@@ -506,19 +551,158 @@ impl Fetcher {
 
 	async fn round(&mut self, shared: &Shared, client: &Client, extra: bool) -> Round {
 		if let Some(read) = self.file.as_deref().map(|path| read_map(path, self.feed.name())) {
-			self.remap(read, &mut lock(&shared.watch).quotes);
+			let mut auto = lock(&shared.outside_auto).clone();
+			self.remap(read, &mut auto, &mut lock(&shared.watch).quotes);
+			*lock(&shared.outside_auto) = auto;
 		}
-		let requests = plan(&*self.feed, &self.map);
+		// A refetch serves a delayed transaction: lookups wait for the timer.
+		if !extra {
+			self.lookups(shared, client).await;
+		}
+		let map = self.effective(shared);
+		let requests = plan(&*self.feed, &map);
 		let mut answers = Vec::with_capacity(requests.len());
 		for request in &requests {
 			answers.push(get(client, request).await);
 		}
-		self.finish(shared, &answers, extra)
+		self.finish(shared, &map, &answers, extra)
+	}
+
+	/// The map a round prices by: the map's own ids and those found for reserves it lacks.
+	fn effective(&self, shared: &Shared) -> Map {
+		let mut map = lock(&shared.outside_auto).clone();
+		map.extend(self.map.iter().map(|(reserve, id)| (*reserve, id.clone())));
+		map
+	}
+
+	/// Reserves from other chains that neither map names and the oracle has priced, skipping those
+	/// whose last lookup came to nothing within [`LOOKUP_RETRY`].
+	fn due(&self, shared: &Shared, now: Instant) -> Vec<(EvmAddress, Origin)> {
+		let Some(caches) = shared.caches.get().filter(|_| self.automap) else {
+			return Vec::new();
+		};
+		let auto = lock(&shared.outside_auto).clone();
+		let unmapped: Vec<(EvmAddress, Origin)> = caches
+			.origins
+			.iter()
+			.filter(|(reserve, _)| !self.map.contains_key(*reserve) && !auto.contains_key(*reserve))
+			.filter(|(reserve, _)| self.tried.get(*reserve).is_none_or(|t| now >= *t + LOOKUP_RETRY))
+			.map(|(reserve, origin)| (*reserve, *origin))
+			.collect();
+		let watch = lock(&shared.watch);
+		unmapped
+			.into_iter()
+			.filter(|(reserve, _)| watch.history.last_sample(reserve).is_some())
+			.collect()
+	}
+
+	/// Take a lookup's id when its price agrees with the oracle's; otherwise try again after
+	/// [`LOOKUP_RETRY`]. `answer` is `None` when the feed can't look the reserve up.
+	fn settle(
+		&mut self,
+		shared: &Shared,
+		reserve: EvmAddress,
+		origin: Origin,
+		answer: Option<Result<Observation, String>>,
+		now: Instant,
+	) -> Found {
+		let oracle = lock(&shared.watch).history.last_sample(&reserve).map(|(_, p)| p);
+		let found = match (answer, oracle) {
+			(None, _) => Found::Unsupported,
+			(Some(Err(e)), _) => Found::Failed(e),
+			(Some(Ok(_)), None) => Found::Failed("the oracle has no price for it".into()),
+			(Some(Ok(o)), Some(oracle)) if spread(o.usd, oracle) < LOOKUP_AGREE => Found::Taken {
+				id: o.id,
+				usd: o.usd,
+				oracle,
+			},
+			(Some(Ok(o)), Some(oracle)) => Found::Far {
+				id: o.id,
+				usd: o.usd,
+				oracle,
+			},
+		};
+		match &found {
+			Found::Taken { id, .. } => {
+				lock(&shared.outside_auto).insert(reserve, id.clone());
+			}
+			_ => {
+				self.tried.insert(reserve, now);
+			}
+		}
+		self.report_lookup(shared, reserve, origin, &found);
+		found
+	}
+
+	fn report_lookup(&self, shared: &Shared, reserve: EvmAddress, origin: Origin, found: &Found) {
+		let (feed, at) = (self.feed.name(), hex(&reserve));
+		let mut record = serde_json::json!({
+			"record": "lookup",
+			"block": shared.best.load(Ordering::Relaxed),
+			"reserve": at,
+			"origin": origin.to_string(),
+		});
+		match found {
+			Found::Taken { id, usd, oracle } => {
+				log::info!(
+					target: LOG_TARGET,
+					"outside prices: reserve {at} from {origin} priced by {feed} as {id}: {usd} against the oracle's {oracle}"
+				);
+				record["result"] = "taken".into();
+				record["id"] = id.as_str().into();
+				record["outside"] = (*usd).into();
+				record["oracle"] = (*oracle).into();
+			}
+			Found::Far { id, usd, oracle } => {
+				log::warn!(
+					target: LOG_TARGET,
+					"outside prices: reserve {at} from {origin} not priced: {feed} lists it as {id} at {usd}, \
+					 {:.3} times the oracle's {oracle}; looking again in an hour",
+					spread(*usd, *oracle)
+				);
+				record["result"] = "far".into();
+				record["id"] = id.as_str().into();
+				record["outside"] = (*usd).into();
+				record["oracle"] = (*oracle).into();
+			}
+			Found::Unsupported => {
+				log::warn!(
+					target: LOG_TARGET,
+					"outside prices: reserve {at} from {origin} has no id, and {feed} can't look it up from there; \
+					 map it by hand"
+				);
+				record["result"] = "unsupported".into();
+			}
+			Found::Failed(e) => {
+				log::warn!(
+					target: LOG_TARGET,
+					"outside prices: reserve {at} from {origin} not priced: lookup failed: {e}; looking again in an hour"
+				);
+				record["result"] = "failed".into();
+				record["error"] = e.as_str().into();
+			}
+		}
+		shared.outside_record(&record);
+	}
+
+	async fn lookups(&mut self, shared: &Shared, client: &Client) {
+		for (reserve, origin) in self.due(shared, Instant::now()) {
+			let answer = match self.feed.lookup(&origin) {
+				Some(request) => Some(
+					get(client, &request)
+						.await
+						.map_err(|e| e.to_string())
+						.and_then(|body| self.feed.parse_lookup(&body)),
+				),
+				None => None,
+			};
+			self.settle(shared, reserve, origin, answer, Instant::now());
+		}
 	}
 
 	/// Store a round's answers and report it. Of this, only the store and a copy for the report hold
 	/// the watch, which every judgement locks.
-	fn finish(&mut self, shared: &Shared, answers: &[Result<Vec<u8>, FetchError>], extra: bool) -> Round {
+	fn finish(&mut self, shared: &Shared, map: &Map, answers: &[Result<Vec<u8>, FetchError>], extra: bool) -> Round {
 		let receipt = Receipt {
 			at: Instant::now(),
 			utc: unix_now(),
@@ -528,16 +712,13 @@ impl Fetcher {
 		let answers = parse_answers(&*self.feed, answers);
 		let (round, snapshot) = {
 			let mut watch = lock(&shared.watch);
-			let round = apply(&self.map, &answers, &mut watch.quotes, receipt, &windows);
-			(
-				round,
-				samples(&self.map, &watch.history, &watch.quotes, receipt, &windows),
-			)
+			let round = apply(map, &answers, &mut watch.quotes, receipt, &windows);
+			(round, samples(map, &watch.history, &watch.quotes, receipt, &windows))
 		};
 		let expired = snapshot.iter().filter(|s| s.state == QuoteState::Expired).count();
 		self.report(shared, &round, extra, receipt, expired);
 		if round.priced {
-			for c in comparisons(&self.map, &snapshot, receipt) {
+			for c in comparisons(map, &snapshot, receipt) {
 				shared.outside_record(&c);
 			}
 		}
@@ -1113,6 +1294,8 @@ mod tests {
 			interval: Duration::from_secs(600),
 			gap: Duration::from_secs(60),
 			expired: 0,
+			automap: true,
+			tried: BTreeMap::new(),
 		};
 		(fetcher, quotes, t0)
 	}
@@ -1121,7 +1304,7 @@ mod tests {
 	fn map_reload_should_keep_last_good_map_when_file_is_invalid() {
 		let (mut f, mut quotes, _) = with_quotes();
 
-		f.remap(Err("expected value at line 1".into()), &mut quotes);
+		f.remap(Err("expected value at line 1".into()), &mut Map::new(), &mut quotes);
 
 		assert_eq!(f.map, map(&[(DOT, "polkadot"), (USDT, "tether")]));
 		assert!(quotes.get(&DOT).is_some() && quotes.get(&USDT).is_some());
@@ -1131,7 +1314,11 @@ mod tests {
 	fn map_reload_should_drop_quote_when_id_changed_and_keep_it_when_unchanged() {
 		let (mut f, mut quotes, _) = with_quotes();
 
-		f.remap(Ok(map(&[(DOT, "polkadot"), (USDT, "usd-coin")])), &mut quotes);
+		f.remap(
+			Ok(map(&[(DOT, "polkadot"), (USDT, "usd-coin")])),
+			&mut Map::new(),
+			&mut quotes,
+		);
 
 		assert_eq!(f.map, map(&[(DOT, "polkadot"), (USDT, "usd-coin")]));
 		assert_eq!(quotes.get(&DOT).map(|q| q.usd), Some(0.583));
@@ -1219,10 +1406,13 @@ mod tests {
 			interval: Duration::from_secs(600),
 			gap: Duration::from_secs(60),
 			expired: 0,
+			automap: true,
+			tried: BTreeMap::new(),
 		};
 
 		let round = fetcher.finish(
 			&shared,
+			&map(&[(DOT, "polkadot")]),
 			&[body(r#"{"polkadot": {"usd": 0.583, "last_updated_at": 1700000000}}"#)],
 			false,
 		);
@@ -1256,5 +1446,209 @@ mod tests {
 
 		assert_eq!(rounds, vec![(1, None), (1, None), (1, Some(Switch::Off))]);
 		assert_eq!(quotes.get(&DOT).map(|q| q.usd), Some(0.583));
+	}
+
+	const WBTC: EvmAddress = [19; 20];
+	const FROM_ETHEREUM: Origin = Origin::Ethereum { contract: [0x22; 20] };
+
+	/// A guard whose market brings `origins` and whose oracle priced `priced` at block 100.
+	fn guard_with(origins: &[(EvmAddress, Origin)], priced: &[(EvmAddress, f64)]) -> Arc<Shared> {
+		let shared = Arc::new(Shared::new(
+			super::super::tests::config(super::super::GuardMode::Hold),
+			None,
+			None,
+		));
+		shared
+			.caches
+			.apply(Ok(super::super::cache::Caches {
+				protocol: Default::default(),
+				contracts: Default::default(),
+				atoken_of: Default::default(),
+				market: None,
+				origins: origins.iter().copied().collect(),
+				loaded_at: 0,
+			}))
+			.unwrap();
+		for (reserve, price) in priced {
+			lock(&shared.watch).history.push(100, *reserve, *price, 1_000);
+		}
+		shared
+	}
+
+	fn fetching(m: Map) -> Fetcher {
+		Fetcher {
+			feed: Box::new(coingecko()),
+			file: None,
+			map: m,
+			interval: Duration::from_secs(600),
+			gap: Duration::from_secs(60),
+			expired: 0,
+			automap: true,
+			tried: BTreeMap::new(),
+		}
+	}
+
+	fn found(id: &str, usd: f64) -> Option<Result<Observation, String>> {
+		Some(Ok(Observation {
+			id: id.into(),
+			usd,
+			observed_at: None,
+		}))
+	}
+
+	#[test]
+	fn lookup_should_be_due_when_map_lacks_a_reserve_the_oracle_prices() {
+		let shared = guard_with(
+			&[(WBTC, FROM_ETHEREUM), (DOT, Origin::Other)],
+			&[(WBTC, 47_226.0), (DOT, 4.2)],
+		);
+
+		let due = fetching(map(&[(DOT, "polkadot")])).due(&shared, Instant::now());
+
+		assert_eq!(due, vec![(WBTC, FROM_ETHEREUM)]);
+	}
+
+	#[test]
+	fn lookup_should_not_be_due_when_an_id_was_found_already() {
+		let shared = guard_with(&[(WBTC, FROM_ETHEREUM)], &[(WBTC, 47_226.0)]);
+		lock(&shared.outside_auto).insert(WBTC, "wrapped-bitcoin".into());
+
+		assert_eq!(fetching(Map::new()).due(&shared, Instant::now()), vec![]);
+	}
+
+	#[test]
+	fn lookup_should_wait_for_an_oracle_price_when_none_is_sampled_yet() {
+		let shared = guard_with(&[(WBTC, FROM_ETHEREUM)], &[]);
+
+		assert_eq!(fetching(Map::new()).due(&shared, Instant::now()), vec![]);
+	}
+
+	#[test]
+	fn lookup_should_be_due_again_an_hour_after_it_came_to_nothing() {
+		let shared = guard_with(&[(WBTC, FROM_ETHEREUM)], &[(WBTC, 47_226.0)]);
+		let (mut f, t0) = (fetching(Map::new()), Instant::now());
+		f.tried.insert(WBTC, t0);
+
+		assert_eq!(f.due(&shared, t0 + LOOKUP_RETRY - Duration::from_secs(1)), vec![]);
+		assert_eq!(f.due(&shared, t0 + LOOKUP_RETRY), vec![(WBTC, FROM_ETHEREUM)]);
+	}
+
+	#[test]
+	fn lookup_should_never_be_due_when_automatic_mapping_is_off() {
+		let shared = guard_with(&[(WBTC, FROM_ETHEREUM)], &[(WBTC, 47_226.0)]);
+		let f = Fetcher {
+			automap: false,
+			..fetching(Map::new())
+		};
+
+		assert_eq!(f.due(&shared, Instant::now()), vec![]);
+	}
+
+	#[test]
+	fn settle_should_take_the_id_when_its_price_agrees_with_the_oracle() {
+		let shared = guard_with(&[(WBTC, FROM_ETHEREUM)], &[(WBTC, 47_226.0)]);
+		let mut f = fetching(map(&[(DOT, "polkadot")]));
+
+		let taken = f.settle(
+			&shared,
+			WBTC,
+			FROM_ETHEREUM,
+			found("wrapped-bitcoin", 47_302.0),
+			Instant::now(),
+		);
+
+		assert_eq!(
+			taken,
+			Found::Taken {
+				id: "wrapped-bitcoin".into(),
+				usd: 47_302.0,
+				oracle: 47_226.0
+			}
+		);
+		assert_eq!(
+			f.effective(&shared),
+			map(&[(DOT, "polkadot"), (WBTC, "wrapped-bitcoin")])
+		);
+	}
+
+	#[test]
+	fn settle_should_refuse_the_id_when_its_price_is_far_from_the_oracle() {
+		// A token of the same name, 20,000 times cheaper.
+		let shared = guard_with(&[(WBTC, FROM_ETHEREUM)], &[(WBTC, 1.0)]);
+		let (mut f, t0) = (fetching(Map::new()), Instant::now());
+
+		let refused = f.settle(&shared, WBTC, FROM_ETHEREUM, found("sigil", 0.000_05), t0);
+
+		assert_eq!(
+			refused,
+			Found::Far {
+				id: "sigil".into(),
+				usd: 0.000_05,
+				oracle: 1.0
+			}
+		);
+		assert_eq!((f.effective(&shared), f.tried.get(&WBTC)), (Map::new(), Some(&t0)));
+	}
+
+	#[test]
+	fn settle_should_try_again_later_when_lookup_failed() {
+		let shared = guard_with(&[(WBTC, FROM_ETHEREUM)], &[(WBTC, 47_226.0)]);
+		let (mut f, t0) = (fetching(Map::new()), Instant::now());
+
+		let failed = f.settle(&shared, WBTC, FROM_ETHEREUM, Some(Err("HTTP 404".into())), t0);
+
+		assert_eq!(failed, Found::Failed("HTTP 404".into()));
+		assert_eq!((f.effective(&shared), f.tried.get(&WBTC)), (Map::new(), Some(&t0)));
+	}
+
+	#[test]
+	fn settle_should_try_again_later_when_feed_cannot_look_the_token_up() {
+		let shared = guard_with(&[(WBTC, Origin::Other)], &[(WBTC, 47_226.0)]);
+		let (mut f, t0) = (fetching(Map::new()), Instant::now());
+
+		let unsupported = f.settle(&shared, WBTC, Origin::Other, None, t0);
+
+		assert_eq!(unsupported, Found::Unsupported);
+		assert_eq!(f.tried.get(&WBTC), Some(&t0));
+	}
+
+	fn with_found_quote() -> (Fetcher, Quotes, Map) {
+		let (f, mut quotes, t0) = with_quotes();
+		let auto = map(&[(WBTC, "wrapped-bitcoin")]);
+		round_of(
+			&coingecko(),
+			&auto,
+			&[body(
+				r#"{"wrapped-bitcoin": {"usd": 47302, "last_updated_at": 1797622276}}"#,
+			)],
+			&mut quotes,
+			receipt(t0, 0),
+		);
+		(f, quotes, auto)
+	}
+
+	#[test]
+	fn map_reload_should_keep_the_quote_of_a_found_id() {
+		let (mut f, mut quotes, mut auto) = with_found_quote();
+
+		f.remap(Ok(map(&[(DOT, "polkadot")])), &mut auto, &mut quotes);
+
+		assert_eq!(
+			(quotes.get(&WBTC).map(|q| q.usd), quotes.get(&USDT).map(|q| q.usd)),
+			(Some(47_302.0), None)
+		);
+	}
+
+	#[test]
+	fn map_reload_should_drop_a_found_id_when_the_map_names_its_reserve() {
+		let (mut f, mut quotes, mut auto) = with_found_quote();
+
+		f.remap(
+			Ok(map(&[(DOT, "polkadot"), (USDT, "tether"), (WBTC, "bitcoin")])),
+			&mut auto,
+			&mut quotes,
+		);
+
+		assert_eq!((auto, quotes.get(&WBTC).map(|q| q.usd)), (Map::new(), None));
 	}
 }

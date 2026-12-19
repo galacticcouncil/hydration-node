@@ -1,7 +1,9 @@
-//! CoinGecko's `/simple/price`: keyless by default, with a Demo or Pro key from the environment.
+//! CoinGecko's `/simple/price`, and `/coins/{platform}/contract/{address}` to find a token's id:
+//! keyless by default, with a Demo or Pro key from the environment.
 
 use super::{Feed, Observation, Request};
 use crate::cerebro_guard::LOG_TARGET;
+use cerebro_hydration::origin::Origin;
 
 const PUBLIC: &str = "https://api.coingecko.com/api/v3";
 const PRO: &str = "https://pro-api.coingecko.com/api/v3";
@@ -31,6 +33,15 @@ impl CoinGecko {
 		Self { key }
 	}
 
+	/// The host and the key header every request carries.
+	fn base(&self) -> (&'static str, Option<(&'static str, String)>) {
+		match &self.key {
+			Key::None => (PUBLIC, None),
+			Key::Demo(key) => (PUBLIC, Some(("x-cg-demo-api-key", key.clone()))),
+			Key::Pro(key) => (PRO, Some(("x-cg-pro-api-key", key.clone()))),
+		}
+	}
+
 	pub fn from_env() -> Self {
 		let var = |name| std::env::var(name).ok().filter(|k: &String| !k.is_empty());
 		let (pro, demo) = (var("COINGECKO_PRO_API_KEY"), var("COINGECKO_DEMO_API_KEY"));
@@ -58,11 +69,7 @@ impl Feed for CoinGecko {
 	}
 
 	fn requests(&self, ids: &[&str]) -> Vec<Request> {
-		let (base, header) = match &self.key {
-			Key::None => (PUBLIC, None),
-			Key::Demo(key) => (PUBLIC, Some(("x-cg-demo-api-key", key.clone()))),
-			Key::Pro(key) => (PRO, Some(("x-cg-pro-api-key", key.clone()))),
-		};
+		let (base, header) = self.base();
 		ids.chunks(BATCH)
 			.map(|chunk| {
 				let ids: Vec<String> = chunk.iter().map(|id| encode(id)).collect();
@@ -88,6 +95,58 @@ impl Feed for CoinGecko {
 				Some(Observation { id, usd, observed_at })
 			})
 			.collect())
+	}
+
+	fn lookup(&self, origin: &Origin) -> Option<Request> {
+		let (platform, address) = platform_address(origin)?;
+		let (base, header) = self.base();
+		Some(Request {
+			url: format!("{base}/coins/{platform}/contract/{address}"),
+			headers: header.into_iter().collect(),
+		})
+	}
+
+	fn parse_lookup(&self, body: &[u8]) -> Result<Observation, String> {
+		let coin: serde_json::Value = serde_json::from_slice(body).map_err(|e| format!("not JSON: {e}"))?;
+		let id = coin
+			.get("id")
+			.and_then(serde_json::Value::as_str)
+			.filter(|id| !id.is_empty())
+			.ok_or("no id")?;
+		let usd = coin
+			.pointer("/market_data/current_price/usd")
+			.and_then(serde_json::Value::as_f64)
+			.filter(|p| p.is_finite() && *p > 0.0)
+			.ok_or("no USD price")?;
+		Ok(Observation {
+			id: id.into(),
+			usd,
+			observed_at: None,
+		})
+	}
+}
+
+/// CoinGecko's platform for where a token comes from, and its address there. Wormhole names chains
+/// by its own ids; a NEAR token's address is a hash of its account, which can't be looked up.
+fn platform_address(origin: &Origin) -> Option<(&'static str, String)> {
+	match origin {
+		Origin::Ethereum { contract } => Some(("ethereum", format!("0x{}", hex::encode(contract)))),
+		Origin::Wormhole { chain: 1, address } => Some(("solana", bs58::encode(address).into_string())),
+		Origin::Wormhole { chain, address } => {
+			let platform = match chain {
+				2 => "ethereum",
+				30 => "base",
+				47 => "hyperevm",
+				72 => "robinhood",
+				_ => return None,
+			};
+			let (padding, evm) = address.split_at(12);
+			padding
+				.iter()
+				.all(|b| *b == 0)
+				.then(|| (platform, format!("0x{}", hex::encode(evm))))
+		}
+		Origin::Other => None,
 	}
 }
 
@@ -293,5 +352,123 @@ mod tests {
 		let body = br#"{"error":"Missing parameter vs_currencies"}"#;
 
 		assert_eq!(observed(&keyless().parse(body).unwrap()), vec![]);
+	}
+
+	fn wormhole(chain: u16, address: &str) -> Origin {
+		Origin::Wormhole {
+			chain,
+			address: hex::decode(address).unwrap().try_into().unwrap(),
+		}
+	}
+
+	fn looked_up(origin: Origin) -> Option<String> {
+		keyless().lookup(&origin).map(|r| r.url)
+	}
+
+	const WBTC: &str = "0000000000000000000000002260fac5e5542a773aa44fbcfedf7c193bc2c599";
+
+	#[test]
+	fn coingecko_lookup_should_ask_for_the_contract_when_token_comes_from_ethereum() {
+		let paxg = Origin::Ethereum {
+			contract: hex::decode("45804880de22913dafe09f4980848ece6ecbaf78")
+				.unwrap()
+				.try_into()
+				.unwrap(),
+		};
+
+		assert_eq!(
+			[looked_up(wormhole(2, WBTC)), looked_up(paxg)],
+			[
+				Some("https://api.coingecko.com/api/v3/coins/ethereum/contract/0x2260fac5e5542a773aa44fbcfedf7c193bc2c599".into()),
+				Some("https://api.coingecko.com/api/v3/coins/ethereum/contract/0x45804880de22913dafe09f4980848ece6ecbaf78".into()),
+			]
+		);
+	}
+
+	#[test]
+	fn coingecko_lookup_should_ask_for_the_mint_when_token_comes_from_solana() {
+		let sol = wormhole(1, "069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001");
+
+		assert_eq!(
+			looked_up(sol).as_deref(),
+			Some("https://api.coingecko.com/api/v3/coins/solana/contract/So11111111111111111111111111111111111111112")
+		);
+	}
+
+	#[test]
+	fn coingecko_lookup_should_name_the_platform_when_wormhole_chain_is_known() {
+		let eurc = wormhole(30, "00000000000000000000000060a3e35cc302bfa44cb288bc5a4f316fdb1adb42");
+		let hype = wormhole(47, "0000000000000000000000005555555555555555555555555555555555555555");
+		let spy = wormhole(72, "000000000000000000000000117cc2133c37b721f49de2a7a74833232b3b4c0c");
+
+		assert_eq!(
+			[eurc, hype, spy].map(looked_up),
+			[
+				Some("https://api.coingecko.com/api/v3/coins/base/contract/0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42".into()),
+				Some("https://api.coingecko.com/api/v3/coins/hyperevm/contract/0x5555555555555555555555555555555555555555".into()),
+				Some("https://api.coingecko.com/api/v3/coins/robinhood/contract/0x117cc2133c37b721f49de2a7a74833232b3b4c0c".into()),
+			]
+		);
+	}
+
+	#[test]
+	fn coingecko_lookup_should_be_none_when_address_cannot_be_looked_up() {
+		// A NEAR token's address is the hash of its account.
+		let near = wormhole(15, "b55c490bafb82aeb4b950fa479341c1b5fbfa814f8253b6acdf8426b7cd9d3c0");
+		let unknown_chain = wormhole(999, WBTC);
+		let not_evm = wormhole(2, "ff00000000000000000000002260fac5e5542a773aa44fbcfedf7c193bc2c599");
+
+		assert_eq!(
+			[near, unknown_chain, not_evm, Origin::Other].map(looked_up),
+			[None, None, None, None]
+		);
+	}
+
+	#[test]
+	fn coingecko_lookup_should_carry_the_key_when_a_key_is_set() {
+		let demo = CoinGecko::new(None, Some("demo-key".into()))
+			.lookup(&wormhole(2, WBTC))
+			.unwrap();
+		let pro = CoinGecko::new(Some("pro-key".into()), None)
+			.lookup(&wormhole(2, WBTC))
+			.unwrap();
+
+		assert_eq!(headers(&demo), vec![("x-cg-demo-api-key", "demo-key")]);
+		assert_eq!(
+			(pro.url.as_str(), headers(&pro)),
+			(
+				"https://pro-api.coingecko.com/api/v3/coins/ethereum/contract/0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+				vec![("x-cg-pro-api-key", "pro-key")]
+			)
+		);
+	}
+
+	/// The parts of CoinGecko's answer for WBTC's Ethereum contract on 2026-12-19 the lookup reads,
+	/// and a few it doesn't.
+	const COIN: &str = r#"{
+		"id": "wrapped-bitcoin", "symbol": "wbtc", "name": "Wrapped Bitcoin",
+		"asset_platform_id": "ethereum", "contract_address": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+		"market_data": {"current_price": {"btc": 0.998, "usd": 47302}, "last_updated": "2026-12-19T08:05:59.000Z"},
+		"tickers": [], "last_updated": "2026-12-19T08:05:59.000Z"
+	}"#;
+
+	#[test]
+	fn coingecko_parse_lookup_should_read_id_and_usd_price_when_coin_is_found() {
+		let o = keyless().parse_lookup(COIN.as_bytes()).unwrap();
+
+		assert_eq!(
+			(o.id.as_str(), o.usd, o.observed_at),
+			("wrapped-bitcoin", 47_302.0, None)
+		);
+	}
+
+	#[test]
+	fn coingecko_parse_lookup_should_fail_when_answer_has_no_usd_price() {
+		let no_price = r#"{"id": "wrapped-bitcoin", "market_data": {"current_price": {"btc": 0.998}}}"#;
+
+		assert_eq!(
+			keyless().parse_lookup(no_price.as_bytes()).map(|o| o.id),
+			Err("no USD price".to_string())
+		);
 	}
 }

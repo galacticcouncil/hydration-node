@@ -42,6 +42,7 @@ pallet-evm = { workspace = true, features = ["std"] }
 pallet-ethereum = { workspace = true, features = ["std"] }
 fp-self-contained = { workspace = true, features = ["std"] }
 orml-tokens = { workspace = true, features = ["std"] }
+polkadot-xcm = { workspace = true, features = ["std"] }
 
 primitive-types = { workspace = true, features = ["std"] }
 codec = { workspace = true, features = ["std"] }

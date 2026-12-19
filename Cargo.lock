@@ -1810,6 +1810,7 @@ dependencies = [
  "sp-core",
  "sp-io",
  "sp-runtime",
+ "staging-xcm",
  "ureq",
 ]
 
@@ -5739,6 +5740,7 @@ version = "15.10.0"
 dependencies = [
  "amm-simulator",
  "async-trait",
+ "bs58",
  "cerebro-core",
  "cerebro-hydration",
  "clap",

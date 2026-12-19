@@ -131,6 +131,12 @@ pub struct LendingCli {
 	#[arg(long)]
 	pub cerebro_guard_outside_map: Option<PathBuf>,
 
+	/// Price only the reserves the map names. Otherwise a reserve the map lacks is looked up by the
+	/// contract its token is bridged from, and the id found is taken when its price is within 10% of
+	/// the oracle's.
+	#[arg(long)]
+	pub cerebro_guard_outside_map_only: bool,
+
 	/// Where outside prices come from. A key is read from the environment, never from a flag:
 	/// `COINGECKO_PRO_API_KEY` or `COINGECKO_DEMO_API_KEY`.
 	#[arg(long, default_value = "coingecko")]
@@ -177,6 +183,7 @@ pub fn outside_config(cli: &LendingCli) -> Result<OutsideConfig, String> {
 	Ok(OutsideConfig {
 		feed: cli.cerebro_guard_outside_feed.clone(),
 		map: cli.cerebro_guard_outside_map.clone(),
+		automap: !cli.cerebro_guard_outside_map_only,
 		interval: Duration::from_secs(interval),
 		refetch: cli.cerebro_guard_outside_refetch_secs.map(Duration::from_secs),
 	})
