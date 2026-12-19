@@ -91,6 +91,16 @@ impl Prices {
 		self.symbols.extend(other.symbols);
 	}
 
+	/// A snapshot of `(asset, answer, decimals)`.
+	#[cfg(test)]
+	pub(crate) fn of(entries: &[(AssetId, u128, u32)]) -> Self {
+		Self {
+			answer_1e8: entries.iter().map(|(a, answer, _)| (*a, *answer)).collect(),
+			decimals: entries.iter().map(|(a, _, dec)| (*a, *dec)).collect(),
+			symbols: HashMap::new(),
+		}
+	}
+
 	pub fn empty() -> Self {
 		Self {
 			answer_1e8: HashMap::new(),

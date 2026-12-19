@@ -71,7 +71,7 @@ pub fn decoded(key: &[u8]) -> bool {
 			})
 			.collect()
 	});
-	key.get(..32).is_some_and(|p| prefixes.iter().any(|d| d == p))
+	key.get(..32).is_some_and(|p| prefixes.iter().any(|d| d == p)) || outbound_queue(key)
 }
 
 /// `Pallet.Item` of a storage key, or the key itself for well-known and unregistered keys.
@@ -117,9 +117,27 @@ fn balance_value(raw: &[u8]) -> Option<Balance> {
 	Balance::decode(&mut &raw[..]).ok()
 }
 
+/// Queues a message leaves the chain through. Matched by prefix: `ParachainSystem` publishes no
+/// storage info, so its items have no name here.
+pub fn outbound_queue(key: &[u8]) -> bool {
+	static PREFIXES: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+	let prefixes = PREFIXES.get_or_init(|| {
+		[
+			("XcmpQueue", "OutboundXcmpMessages"),
+			("ParachainSystem", "PendingUpwardMessages"),
+		]
+		.map(|(pallet, item)| [sp_core::twox_128(pallet.as_bytes()), sp_core::twox_128(item.as_bytes())].concat())
+	});
+	prefixes.iter().any(|p| key.starts_with(p))
+}
+
 pub fn decode(changes: &[Change]) -> StateDelta {
 	let mut d = StateDelta::default();
 	for c in changes {
+		if outbound_queue(&c.key) {
+			d.xcm_out = true;
+			continue;
+		}
 		let name = item_name(&c.key);
 		let rest = c.key.get(32..).unwrap_or_default();
 		let decoded = match name.as_str() {
@@ -152,8 +170,10 @@ pub fn decode(changes: &[Change]) -> StateDelta {
 				.get(16..36)
 				.and_then(|addr| addr.try_into().ok())
 				.zip(rest.get(52..84).and_then(|s| s.try_into().ok()))
-				.map(|slot| d.evm_slots.insert(slot))
+				.zip(both(c, [0u8; 32], |raw| raw.try_into().ok()))
+				.map(|(slot, values)| d.evm_slots.insert(slot, values))
 				.map(drop),
+
 			_ => {
 				*d.other.entry(name.clone()).or_default() += 1;
 				Some(())
@@ -267,10 +287,28 @@ mod tests {
 		let c = Change {
 			key: pallet_evm::AccountStorages::<Runtime>::hashed_key_for(contract, slot),
 			pre: None,
+			post: Some(vec![7; 32]),
+		};
+
+		assert_eq!(
+			decode(&[c]).evm_slots,
+			BTreeMap::from([((contract.0, slot.0), ([0; 32], [7; 32]))])
+		);
+	}
+
+	#[test]
+	fn decode_should_flag_xcm_out_when_outbound_message_is_queued() {
+		let c = Change {
+			key: [
+				sp_core::twox_128(b"XcmpQueue"),
+				sp_core::twox_128(b"OutboundXcmpMessages"),
+			]
+			.concat(),
+			pre: None,
 			post: Some(vec![1]),
 		};
 
-		assert_eq!(decode(&[c]).evm_slots, BTreeSet::from([(contract.0, slot.0)]));
+		assert!(decode(&[c]).xcm_out);
 	}
 
 	#[test]
@@ -294,6 +332,25 @@ mod tests {
 	#[test]
 	fn decoded_should_accept_token_account_when_key_is_decoded_item() {
 		assert!(decoded(&tokens_key(WHO, 5)));
+	}
+
+	#[test]
+	fn decoded_should_accept_upward_message_queue_when_it_has_no_storage_info() {
+		let key = [
+			sp_core::twox_128(b"ParachainSystem"),
+			sp_core::twox_128(b"PendingUpwardMessages"),
+		]
+		.concat();
+
+		assert!(decoded(&key));
+		assert!(
+			decode(&[Change {
+				key,
+				pre: None,
+				post: None
+			}])
+			.xcm_out
+		);
 	}
 
 	#[test]

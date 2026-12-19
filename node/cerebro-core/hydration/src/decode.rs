@@ -15,6 +15,7 @@ pub type EventRecord = frame_system::EventRecord<RuntimeEvent, H256>;
 pub type Decoded = (Phase, ChainEvent, Option<RawDebtLeg>);
 
 /// A raw Aave debt leg before reserve→asset resolution (which needs chain access).
+#[derive(Clone)]
 pub struct RawDebtLeg {
 	pub who: EvmAddress,
 	pub reserve: H160,
@@ -121,6 +122,11 @@ pub fn map_records(records: &[Record]) -> Vec<Decoded> {
 /// Translate one runtime event into zero or more `ChainEvent`s (excluding Aave legs, handled
 /// separately for reserve resolution).
 fn chain_events(ev: &RuntimeEvent) -> Vec<ChainEvent> {
+	if let RuntimeEvent::Ethereum(pallet_ethereum::Event::Executed { from, .. }) = ev {
+		return vec![ChainEvent::EvmSender {
+			who: cerebro_core::accounts::evm_account(&from.0),
+		}];
+	}
 	// Fee / signer.
 	if let RuntimeEvent::TransactionPayment(pallet_transaction_payment::Event::TransactionFeePaid {
 		who,
@@ -133,8 +139,30 @@ fn chain_events(ev: &RuntimeEvent) -> Vec<ChainEvent> {
 			amount: *actual_fee,
 		}];
 	}
-	// Reward claims (earned yield, folded out of profit): staking pays native HDX; the two LM
-	// pallets pay their farm's reward currency.
+	// Reward claims (earned yield, folded out of profit): staking and gigaHDX pay native HDX; the
+	// two LM pallets pay their farm's reward currency.
+	if let RuntimeEvent::GigaHdxRewards(pallet_gigahdx_rewards::Event::RewardsClaimed { who, total_hdx, .. }) = ev {
+		return vec![
+			ChainEvent::RewardClaimed {
+				who: acc(who),
+				asset: NATIVE_ASSET,
+				amount: *total_hdx,
+			},
+			ChainEvent::Notable(Notable::Reward {
+				venue: "gigahdx-rewards",
+			}),
+		];
+	}
+	if let RuntimeEvent::GigaHdx(pallet_gigahdx::Event::YieldRealized { who, amount }) = ev {
+		return vec![
+			ChainEvent::RewardClaimed {
+				who: acc(who),
+				asset: NATIVE_ASSET,
+				amount: *amount,
+			},
+			ChainEvent::Notable(Notable::Reward { venue: "gigahdx-yield" }),
+		];
+	}
 	if let RuntimeEvent::Staking(pallet_staking::Event::RewardsClaimed { who, paid_rewards, .. }) = ev {
 		return vec![
 			ChainEvent::RewardClaimed {
@@ -651,6 +679,51 @@ mod tests {
 		let records = decode_record_stream(&legacy_dca_record_then_runtime_record()).expect("decodes");
 
 		assert_started_then_inert(&map_records(&records));
+	}
+
+	#[test]
+	fn chain_events_should_emit_reward_claimed_when_gigahdx_rewards_are_claimed() {
+		let who = AccountId::from([7u8; 32]);
+		let ev = RuntimeEvent::GigaHdxRewards(pallet_gigahdx_rewards::Event::RewardsClaimed {
+			who: who.clone(),
+			total_hdx: 1_000,
+			gigahdx_received: 900,
+		});
+
+		assert_eq!(
+			chain_events(&ev),
+			vec![
+				ChainEvent::RewardClaimed {
+					who: acc(&who),
+					asset: NATIVE_ASSET,
+					amount: 1_000,
+				},
+				ChainEvent::Notable(Notable::Reward {
+					venue: "gigahdx-rewards",
+				}),
+			]
+		);
+	}
+
+	#[test]
+	fn chain_events_should_emit_reward_claimed_when_gigahdx_yield_is_realized() {
+		let who = AccountId::from([7u8; 32]);
+		let ev = RuntimeEvent::GigaHdx(pallet_gigahdx::Event::YieldRealized {
+			who: who.clone(),
+			amount: 1_000,
+		});
+
+		assert_eq!(
+			chain_events(&ev),
+			vec![
+				ChainEvent::RewardClaimed {
+					who: acc(&who),
+					asset: NATIVE_ASSET,
+					amount: 1_000,
+				},
+				ChainEvent::Notable(Notable::Reward { venue: "gigahdx-yield" }),
+			]
+		);
 	}
 
 	fn assert_started_then_inert(decoded: &[Decoded]) {

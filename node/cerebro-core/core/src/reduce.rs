@@ -72,6 +72,9 @@ pub fn reduce(events: &[(Phase, ChainEvent)], protocol: &ProtocolAccounts) -> Bl
 				flows.signer = Some(*who);
 				flows.fee_paid = *amount;
 			}
+			ChainEvent::EvmSender { who } => {
+				flows.signer.get_or_insert(*who);
+			}
 			ChainEvent::Liquidity => flows.has_lp_event = true,
 			ChainEvent::Notable(n) => flows.notable.push(n.clone()),
 			ChainEvent::AavePosition(d) => flows.debt_legs.push(d.clone()),

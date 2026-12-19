@@ -2,6 +2,7 @@
 //! public status/held endpoint would advertise which transactions it is excluding.
 
 use super::{lock, shadow, GuardMode, Readiness, Shared};
+use cerebro_core::lending::{Action, QuoteState};
 use hydradx_runtime::opaque::Block;
 use jsonrpsee::{
 	core::{async_trait, RpcResult},
@@ -13,9 +14,10 @@ use sc_rpc_api::check_if_safe;
 use sc_transaction_pool_api::{InPoolTransaction, TransactionPool, TxInvalidityReportMap};
 use serde::Serialize;
 use sp_blockchain::HeaderBackend;
-use sp_core::H256;
+use sp_core::{H160, H256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub const DEFAULT_RELEASE_TTL: u32 = 10;
 const HELD_NOTE: &str = "excluded from this node's proposals only";
@@ -111,6 +113,23 @@ pub trait CerebroGuardRpc {
 
 	#[method(name = "cerebroGuard_drop", with_extensions)]
 	async fn drop_tx(&self, hash: H256, reason: String) -> RpcResult<DropResult>;
+
+	/// What the lending rules watch and remember.
+	#[method(name = "cerebroGuard_lending", with_extensions)]
+	async fn lending(&self) -> RpcResult<serde_json::Value>;
+
+	/// A price from outside the chain for a reserve the guard asked about. False when it didn't.
+	#[method(name = "cerebroGuard_outsidePrice", with_extensions)]
+	async fn outside_price(&self, reserve: H160, price: f64) -> RpcResult<bool>;
+
+	/// Put an account under watch. Returns the last block of the watch.
+	#[method(name = "cerebroGuard_watch", with_extensions)]
+	async fn watch(&self, account: H256, blocks: Option<u32>) -> RpcResult<u32>;
+
+	/// Ask for the health of these accounts by every witness; the answers go to the audit log at
+	/// the next imported block. Returns how many are queued.
+	#[method(name = "cerebroGuard_probe", with_extensions)]
+	async fn probe(&self, users: Vec<H160>) -> RpcResult<usize>;
 }
 
 pub struct CerebroGuardRpcImpl {
@@ -226,6 +245,115 @@ impl CerebroGuardRpcImpl {
 	}
 }
 
+impl CerebroGuardRpcImpl {
+	pub fn lending(&self) -> serde_json::Value {
+		let cfg = &self.shared.config.lending;
+		let caches = self.shared.caches.get();
+		let market = caches.as_ref().and_then(|c| c.market.as_ref());
+		let (_, best) = self.pool.best();
+		let deferred = lock(&self.shared.deferrals).len();
+		let automatic = lock(&self.shared.outside_auto).clone();
+		let w = lock(&self.shared.watch);
+		let since = best.saturating_sub(cfg.screen.history_window);
+		let feed = (cfg.screen.ceilings.outside != Action::Off).then_some(self.shared.config.outside.feed.as_str());
+		let (now, windows) = (Instant::now(), &cfg.screen.windows);
+		let quote = |reserve: &[u8; 20]| {
+			let state = w.quotes.state(reserve, now, windows);
+			let source = if w.outside.contains_key(reserve) {
+				Some("manual")
+			} else {
+				feed.filter(|_| state == QuoteState::Fresh)
+			};
+			let quote = w
+				.quotes
+				.get(reserve)
+				.map(|q| {
+					serde_json::json!({
+						"id": q.id,
+						"usd": q.usd,
+						"state": state.as_str(),
+						"ageSecs": q.age_secs(now),
+						"providerTime": q.observed_at,
+						"receivedBlock": q.received_block,
+						"lastFetchOk": q.failures == 0,
+						"failures": q.failures,
+					})
+				})
+				.or_else(|| {
+					w.quotes.unpriced(reserve).map(|(id, failures)| {
+						serde_json::json!({ "id": id, "state": state.as_str(), "lastFetchOk": false, "failures": failures })
+					})
+				});
+			(quote, source)
+		};
+		serde_json::json!({
+			"ceilings": format!("{:?}", cfg.screen.ceilings),
+			"sampledAt": w.sampled_at,
+			"deferred": deferred,
+			"wanted": w.wanted.iter().map(|(k, v)| (shadow::hex(k), *v)).collect::<BTreeMap<_, _>>(),
+			"outside": w.outside.iter().map(|(k, v)| (shadow::hex(k), *v)).collect::<BTreeMap<_, _>>(),
+			"feed": feed,
+			"feedSwitchedOff": w.quotes.is_off(),
+			"automatic": automatic.iter().map(|(k, v)| (shadow::hex(k), v.clone())).collect::<BTreeMap<_, _>>(),
+			"flagged": w.flagged.iter().map(|(k, v)| (shadow::hex(k), *v)).collect::<BTreeMap<_, _>>(),
+			"reserves": market.map(|m| m.reserves.iter().map(|r| {
+				let (quote, source) = quote(&r.asset.0);
+				serde_json::json!({
+					"reserve": shadow::hex(r.asset.as_bytes()),
+					"asset": r.asset_id,
+					"decimals": r.decimals,
+					"threshold": r.threshold,
+					"source": shadow::hex(r.source.as_bytes()),
+					"oracle": w.history.last(&r.asset.0),
+					"hist": w.history.range(&r.asset.0, since).map(|(lo, hi)| [lo, hi]),
+					"pool": w.pool.get(&r.asset.0),
+					"basis": w.basis.get(&r.asset.0),
+					"quote": quote,
+					"outsideSource": source,
+				})
+			}).collect::<Vec<_>>()),
+			"roots": market.map(|m| m.roots.iter().map(|(c, k)| serde_json::json!({
+				"contract": shadow::hex(c),
+				"kind": format!("{k:?}"),
+			})).collect::<Vec<_>>()),
+		})
+	}
+
+	pub fn outside_price(&self, reserve: H160, price: f64) -> bool {
+		let (_, best) = self.pool.best();
+		let mut w = lock(&self.shared.watch);
+		let wanted = w.wanted.contains_key(&reserve.0) && price.is_finite() && price > 0.0;
+		if wanted {
+			// ponytail: the price stays for as long as the reserve is wanted, however old it gets;
+			// keep the block it arrived at and drop it after a few once a real fetcher exists.
+			w.outside.insert(reserve.0, price);
+		}
+		drop(w);
+		self.shared.audit(shadow::audit(
+			"outside_price",
+			&H256::zero(),
+			best,
+			format!("{} at {price}", shadow::hex(reserve.as_bytes())),
+			serde_json::json!({ "accepted": wanted }),
+		));
+		wanted
+	}
+
+	pub fn watch(&self, account: H256, blocks: Option<u32>) -> u32 {
+		let (_, best) = self.pool.best();
+		let until = best.saturating_add(blocks.unwrap_or(self.shared.config.lending.screen.watch_blocks));
+		lock(&self.shared.watch).flagged.insert(account.0, until);
+		self.shared.audit(shadow::audit(
+			"watch",
+			&H256::zero(),
+			best,
+			format!("{} by operator", shadow::hex(account.as_bytes())),
+			serde_json::json!({ "untilBlock": until }),
+		));
+		until
+	}
+}
+
 fn unknown(hash: H256) -> ErrorObjectOwned {
 	ErrorObjectOwned::owned(
 		jsonrpsee::types::error::INVALID_PARAMS_CODE,
@@ -261,6 +389,28 @@ impl CerebroGuardRpcServer for CerebroGuardRpcImpl {
 		check_if_safe(ext)?;
 		CerebroGuardRpcImpl::drop_tx(self, hash, reason)
 	}
+
+	async fn lending(&self, ext: &Extensions) -> RpcResult<serde_json::Value> {
+		check_if_safe(ext)?;
+		Ok(CerebroGuardRpcImpl::lending(self))
+	}
+
+	async fn outside_price(&self, ext: &Extensions, reserve: H160, price: f64) -> RpcResult<bool> {
+		check_if_safe(ext)?;
+		Ok(CerebroGuardRpcImpl::outside_price(self, reserve, price))
+	}
+
+	async fn watch(&self, ext: &Extensions, account: H256, blocks: Option<u32>) -> RpcResult<u32> {
+		check_if_safe(ext)?;
+		Ok(CerebroGuardRpcImpl::watch(self, account, blocks))
+	}
+
+	async fn probe(&self, ext: &Extensions, users: Vec<H160>) -> RpcResult<usize> {
+		check_if_safe(ext)?;
+		let mut queue = lock(&self.shared.probes);
+		queue.extend(users);
+		Ok(queue.len())
+	}
 }
 
 #[cfg(test)]
@@ -287,9 +437,14 @@ mod tests {
 	}
 
 	fn rpc(mode: GuardMode) -> (CerebroGuardRpcImpl, Arc<Shared>) {
+		rpc_with(mode, super::super::lending::LendingConfig::off())
+	}
+
+	fn rpc_with(mode: GuardMode, lending: super::super::lending::LendingConfig) -> (CerebroGuardRpcImpl, Arc<Shared>) {
 		let shared = Arc::new(Shared::new(
 			GuardConfig {
 				mode,
+				monitor: false,
 				thresholds: Thresholds {
 					min_usd: Usd6::from_dollars(50.0),
 					min_pool_leak: Usd6::from_dollars(100.0),
@@ -301,6 +456,8 @@ mod tests {
 				block_budget: None,
 				cache_refresh: 300,
 				ban_seconds: 5,
+				lending,
+				outside: Default::default(),
 			},
 			None,
 			None,
@@ -403,5 +560,133 @@ mod tests {
 		assert!(!status.ready);
 		assert_eq!(status.not_ready_reason.as_deref(), Some("runtime version: unavailable"));
 		assert_eq!(status.chain_spec_version, 452);
+	}
+
+	#[test]
+	fn manual_rpc_should_work_as_before_when_rule_is_off() {
+		let (rpc, shared) = rpc(GuardMode::Hold);
+		let reserve = H160::repeat_byte(1);
+		lock(&shared.watch).wanted.insert(reserve.0, 300);
+
+		let accepted = rpc.outside_price(reserve, 702.5);
+		let unwanted = rpc.outside_price(H160::repeat_byte(2), 1.0);
+
+		assert!(accepted && !unwanted);
+		assert_eq!(lock(&shared.watch).outside.get(&reserve.0), Some(&702.5));
+		let lending = rpc.lending();
+		assert_eq!(lending["feed"], serde_json::Value::Null);
+		assert_eq!(lending["outside"][format!("0x{}", "01".repeat(20))], 702.5);
+	}
+
+	#[test]
+	fn lending_should_show_quote_state_and_source_per_reserve() {
+		use cerebro_hydration::mm::{Market, Reserve};
+		use cerebro_hydration::quotes::{Fetched, Receipt};
+
+		let mut lending = super::super::lending::LendingConfig::off();
+		lending.screen.ceilings.outside = Action::Hold;
+		let (rpc, shared) = rpc_with(GuardMode::Hold, lending);
+		let reserve = |n: u8| Reserve {
+			asset: H160::repeat_byte(n),
+			asset_id: Some(u32::from(n)),
+			atoken: H160::zero(),
+			decimals: 18,
+			threshold: 0.8,
+			source: H160::zero(),
+		};
+		let market = Market {
+			reserves: vec![reserve(1), reserve(2), reserve(3), reserve(4), reserve(5)],
+			..Default::default()
+		};
+		shared
+			.caches
+			.apply(Ok(super::super::cache::Caches {
+				protocol: Default::default(),
+				contracts: Default::default(),
+				atoken_of: Default::default(),
+				market: Some(market),
+				origins: Default::default(),
+				loaded_at: 0,
+			}))
+			.unwrap();
+		let receipt = Receipt {
+			at: Instant::now(),
+			utc: 1_797_622_282,
+			block: 7,
+		};
+		{
+			let windows = shared.config.lending.screen.windows;
+			let mut w = lock(&shared.watch);
+			let price = |usd, observed_at| Fetched::Price { usd, observed_at };
+			w.quotes.record(
+				[1; 20],
+				"polkadot",
+				price(0.583, Some(1_797_622_277)),
+				receipt,
+				&windows,
+			);
+			w.quotes
+				.record([2; 20], "tether", price(0.999, None), receipt, &windows);
+			w.outside.insert([2; 20], 1.0);
+			w.quotes
+				.record([4; 20], "usd-coin", price(1.0, None), receipt, &windows);
+			w.quotes.record([5; 20], "spdr", Fetched::Failed, receipt, &windows);
+			w.quotes.record([5; 20], "spdr", Fetched::Missing, receipt, &windows);
+		}
+
+		let reserves = rpc.lending()["reserves"].clone();
+
+		assert_eq!(rpc.lending()["feed"], "coingecko");
+		let fresh = &reserves[0];
+		assert_eq!(fresh["outsideSource"], "coingecko");
+		assert_eq!(
+			(
+				&fresh["quote"]["id"],
+				&fresh["quote"]["state"],
+				&fresh["quote"]["usd"],
+				&fresh["quote"]["providerTime"],
+				&fresh["quote"]["receivedBlock"],
+				&fresh["quote"]["lastFetchOk"],
+				&fresh["quote"]["failures"],
+			),
+			(
+				&serde_json::json!("polkadot"),
+				&serde_json::json!("fresh"),
+				&serde_json::json!(0.583),
+				&serde_json::json!(1_797_622_277u64),
+				&serde_json::json!(7),
+				&serde_json::json!(true),
+				&serde_json::json!(0),
+			)
+		);
+		assert!(fresh["quote"]["ageSecs"].as_u64().is_some_and(|a| a >= 5), "{fresh}");
+		assert_eq!(reserves[1]["outsideSource"], "manual");
+		assert_eq!(reserves[1]["quote"]["state"], "degraded");
+		assert_eq!(
+			(&reserves[2]["outsideSource"], &reserves[2]["quote"]),
+			(&serde_json::Value::Null, &serde_json::Value::Null)
+		);
+		// A degraded quote never stands in for the outside price of the other rules.
+		assert_eq!(
+			(&reserves[3]["outsideSource"], &reserves[3]["quote"]["state"]),
+			(&serde_json::Value::Null, &serde_json::json!("degraded"))
+		);
+		assert_eq!(
+			reserves[4]["quote"],
+			serde_json::json!({ "id": "spdr", "state": "missing", "lastFetchOk": false, "failures": 2 })
+		);
+	}
+
+	#[test]
+	fn lending_should_list_ids_found_for_reserves_the_map_lacks() {
+		let mut lending = super::super::lending::LendingConfig::off();
+		lending.screen.ceilings.outside = Action::Hold;
+		let (rpc, shared) = rpc_with(GuardMode::Hold, lending);
+		super::super::lock(&shared.outside_auto).insert([19; 20], "wrapped-bitcoin".into());
+
+		assert_eq!(
+			rpc.lending()["automatic"],
+			serde_json::json!({ "0x1313131313131313131313131313131313131313": "wrapped-bitcoin" })
+		);
 	}
 }

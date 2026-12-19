@@ -5,18 +5,23 @@
 pub mod cache;
 pub mod events;
 pub mod hold;
+pub mod lending;
+pub mod monitor;
+pub mod outside;
 pub mod rpc;
 pub mod shadow;
 pub mod transport;
 
 use cache::{CacheSlot, Caches};
+use cerebro_core::lending::{Action, Deferrals};
 use cerebro_core::model::Trade;
 use cerebro_core::value::Usd6;
-use cerebro_hydration::decode::map_records;
+use cerebro_hydration::decode::{map_records, RawDebtLeg};
 use cerebro_hydration::guard::{
 	self as judge, candidate_of, is_candidate, plan, read_oracle, read_point, with_state, Accumulators, Candidate,
 	GuardCtx, InconclusiveReason, Judgement, PointView, ReadPlan, Thresholds, Verdict, POST, PRE,
 };
+use cerebro_hydration::mm::{self, Watch};
 use cerebro_hydration::pricing::Prices;
 use cerebro_hydration::state::{self, Change};
 use cerebro_hydration::{permit, xcm, Prefetch, Transport};
@@ -25,6 +30,7 @@ use events::{EventsError, EventsReader, Mark, RawStorage};
 use fp_rpc::EthereumRuntimeRPCApi;
 use hold::{Held, HoldBook, Removal};
 use hydradx_runtime::opaque::Block;
+use lending::{LendCtx, LendingCli, LendingConfig, Lent};
 use sc_basic_authorship::{ExtrinsicGuard, GuardContext, GuardOutcome, GuardSession};
 use sc_block_builder::{BlockBuilder, BlockBuilderApi};
 use shadow::{JsonlWriter, RecordCtx, StageMicros};
@@ -91,22 +97,35 @@ pub struct CerebroGuardCli {
 	/// Imported blocks between refreshes of the guard's protocol-account and registry caches.
 	#[arg(long, default_value_t = 300)]
 	pub cerebro_guard_cache_refresh: u32,
+
+	/// On a node that does not author blocks, run the guard record-only over every block that
+	/// becomes best and every transaction that becomes ready in the pool.
+	#[arg(long)]
+	pub cerebro_guard_monitor: bool,
+
+	#[command(flatten)]
+	pub lending: LendingCli,
 }
 
 #[derive(Debug, Clone)]
 pub struct GuardConfig {
 	pub mode: GuardMode,
+	pub monitor: bool,
 	pub thresholds: Thresholds,
 	pub finalize_reserve: Option<Duration>,
 	pub block_budget: Option<Duration>,
 	pub cache_refresh: u32,
 	pub ban_seconds: u64,
+	pub lending: LendingConfig,
+	pub outside: outside::OutsideConfig,
 }
 
 impl GuardConfig {
-	pub fn from_cli(cli: &CerebroGuardCli, ban_seconds: u64) -> Self {
-		Self {
+	pub fn from_cli(cli: &CerebroGuardCli, ban_seconds: u64) -> Result<Self, String> {
+		let outside = lending::outside_config(&cli.lending)?;
+		Ok(Self {
 			mode: cli.cerebro_guard,
+			monitor: cli.cerebro_guard_monitor,
 			thresholds: Thresholds {
 				// Signer gain never holds: profitable arbitrage and liquidations look the same.
 				min_usd: Usd6(i128::MAX),
@@ -119,7 +138,9 @@ impl GuardConfig {
 			block_budget: cli.cerebro_guard_block_budget_ms.map(Duration::from_millis),
 			cache_refresh: cli.cerebro_guard_cache_refresh,
 			ban_seconds,
-		}
+			lending: LendingConfig::from_cli(&cli.lending),
+			outside,
+		})
 	}
 }
 
@@ -157,10 +178,21 @@ pub enum Stage {
 	Pre,
 	Judge,
 	Repush,
+	/// The lending screen; part of pass 1's time.
+	Lend,
+	/// The observer of imported blocks; off the proposal path.
+	Observe,
 }
 
 impl Stage {
-	const ALL: [Stage; 4] = [Stage::Pass1, Stage::Pre, Stage::Judge, Stage::Repush];
+	const ALL: [Stage; 6] = [
+		Stage::Pass1,
+		Stage::Pre,
+		Stage::Judge,
+		Stage::Repush,
+		Stage::Lend,
+		Stage::Observe,
+	];
 
 	fn as_str(self) -> &'static str {
 		match self {
@@ -168,6 +200,8 @@ impl Stage {
 			Stage::Pre => "pre",
 			Stage::Judge => "judge",
 			Stage::Repush => "repush",
+			Stage::Lend => "lend",
+			Stage::Observe => "observe",
 		}
 	}
 
@@ -178,6 +212,7 @@ impl Stage {
 			Stage::Pre => Duration::from_millis(25),
 			Stage::Judge => Duration::from_millis(5),
 			Stage::Repush => Duration::from_millis(15),
+			Stage::Lend | Stage::Observe => Duration::ZERO,
 		}
 	}
 }
@@ -262,7 +297,7 @@ impl Budget {
 #[derive(Debug, Default)]
 pub struct Stats {
 	pub counters: BTreeMap<String, u64>,
-	pub stages: [StageStats; 4],
+	pub stages: [StageStats; 6],
 	pub stops: u64,
 	pub budget_exhausted: u64,
 	pub events_resync: u64,
@@ -350,12 +385,22 @@ pub struct Shared {
 	pub config: GuardConfig,
 	pub caches: CacheSlot,
 	pub holds: Mutex<HoldBook>,
+	pub deferrals: Mutex<Deferrals>,
+	pub watch: Mutex<Watch>,
+	/// Accounts whose health the observer reports at the next imported block.
+	pub probes: Mutex<Vec<sp_core::H160>>,
 	pub stats: Mutex<Stats>,
 	pub state: Mutex<RuntimeState>,
 	pub best: AtomicU32,
+	/// Wakes the outside-price task for a refetch.
+	pub refetch: tokio::sync::Notify,
+	/// Ids the outside-price task found for reserves its map lacks. Never locked with the watch held.
+	pub outside_auto: Mutex<outside::Map>,
 	metrics: Option<Metrics>,
 	shadow: Option<JsonlWriter>,
 	audit: Option<JsonlWriter>,
+	/// Outside-price rounds and comparisons, kept out of the audit log and its warnings.
+	outside: Option<JsonlWriter>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -384,11 +429,29 @@ impl Shared {
 			config,
 			caches: CacheSlot::default(),
 			holds: Mutex::new(HoldBook::default()),
+			deferrals: Mutex::new(Deferrals::default()),
+			watch: Mutex::new(Watch::default()),
+			probes: Mutex::new(Vec::new()),
 			stats: Mutex::new(Stats::default()),
 			best: AtomicU32::new(0),
+			refetch: tokio::sync::Notify::new(),
+			outside_auto: Mutex::new(outside::Map::new()),
 			metrics,
 			shadow: open("shadow.jsonl"),
 			audit: open("audit.jsonl"),
+			outside: open("outside.jsonl"),
+		}
+	}
+
+	/// Ask the outside-price task to fetch now. Never waits.
+	pub fn signal_refetch(&self) {
+		self.bump("outside:refetch:signalled".into());
+		self.refetch.notify_one();
+	}
+
+	pub fn outside_record(&self, record: &serde_json::Value) {
+		if let Some(w) = &self.outside {
+			w.write(record);
 		}
 	}
 
@@ -400,6 +463,10 @@ impl Shared {
 		if let Some(m) = &self.metrics {
 			m.checked.with_label_values(&[verdict.kind(), verdict.reason()]).inc();
 		}
+	}
+
+	pub fn bump(&self, key: String) {
+		*lock(&self.stats).counters.entry(key).or_default() += 1;
 	}
 
 	fn observe(&self, stage: Stage, d: Duration) {
@@ -486,7 +553,9 @@ impl Shared {
 	/// Prune holds and releases at a new best block.
 	pub fn prune(&self, best: u32, in_pool: impl Fn(&H256) -> bool) {
 		self.best.store(best, Ordering::Relaxed);
-		let removals = lock(&self.holds).prune(best, in_pool);
+		let removals = lock(&self.holds).prune(best, &in_pool);
+		let linger = self.config.lending.defer_max_blocks.saturating_add(DEFERRAL_LINGER);
+		lock(&self.deferrals).retain(best, linger, |h| in_pool(&H256(*h)));
 		for r in removals {
 			let (action, hash) = match r {
 				Removal::Pruned(h) => ("prune", h),
@@ -535,14 +604,8 @@ impl<C: CallApiAt<Block>> CerebroGuard<C> {
 		}
 		(Readiness::Ready, version.spec_version)
 	}
-}
 
-impl<C> ExtrinsicGuard<Block, C, H256> for CerebroGuard<C>
-where
-	C: ProvideRuntimeApi<Block> + CallApiAt<Block> + Send + Sync + 'static,
-	C::Api: BlockBuilderApi<Block> + EthereumRuntimeRPCApi<Block>,
-{
-	fn start(&self, ctx: GuardContext<Block>) -> Box<dyn GuardSession<Block, C, H256> + Send + '_> {
+	fn session(&self, ctx: GuardContext<Block>) -> Session<'_> {
 		let (readiness, chain_spec_version) = self.readiness(ctx.parent_hash);
 		let eff = effective(self.shared.config.mode, &readiness);
 		match &readiness {
@@ -559,7 +622,17 @@ where
 			effective: eff,
 		};
 		self.shared.update_gauges();
-		Box::new(Session::new(&self.shared, ctx, eff))
+		Session::new(&self.shared, ctx, eff)
+	}
+}
+
+impl<C> ExtrinsicGuard<Block, C, H256> for CerebroGuard<C>
+where
+	C: ProvideRuntimeApi<Block> + CallApiAt<Block> + Send + Sync + 'static,
+	C::Api: BlockBuilderApi<Block> + EthereumRuntimeRPCApi<Block>,
+{
+	fn start(&self, ctx: GuardContext<Block>) -> Box<dyn GuardSession<Block, C, H256> + Send + '_> {
+		Box::new(self.session(ctx))
 	}
 }
 
@@ -584,6 +657,10 @@ fn always_include(xt: &[u8]) -> bool {
 		)
 }
 
+/// Blocks past its longest deferral that a transaction's deferral outlives the pool, to cover an
+/// abandoned block that had included it.
+const DEFERRAL_LINGER: u32 = 32;
+
 /// Everything that belongs to one proposal. Dropped with it, so an abandoned proposal leaves
 /// nothing behind but its committed holds.
 pub struct Session<'a> {
@@ -597,6 +674,14 @@ pub struct Session<'a> {
 	trades: Vec<Trade>,
 	oracle: Prices,
 	budget: Budget,
+	/// The money-market oracle's answers at the block's current state, once known.
+	prices: Option<Vec<Option<f64>>>,
+	/// A transaction went in unscreened: the observer's sample of the parent no longer stands in
+	/// for the block's current state.
+	unscreened: bool,
+	/// Where the monitor took the session's transactions from. Such a session records every
+	/// judgement, not only the ones that hold.
+	monitor: Option<&'static str>,
 }
 
 /// What pass 1 decided inside the extrinsic's own transaction.
@@ -605,7 +690,7 @@ enum Pass1 {
 	Commit {
 		mark: Option<Mark>,
 		index: Option<u32>,
-		judgement: Judgement,
+		judgement: Box<Judgement>,
 		candidate: bool,
 		resync: bool,
 	},
@@ -640,7 +725,8 @@ fn pass1<T: Transport + RawStorage>(
 	xt: &[u8],
 	cx: &GuardCtx,
 	caches: &Caches,
-) -> (Pass1, Rebuilt) {
+	lend: Option<&LendCtx>,
+) -> (Pass1, Rebuilt, Option<Lent>) {
 	let applied = match events.read(t) {
 		Ok(a) => a,
 		Err(e) => {
@@ -648,11 +734,14 @@ fn pass1<T: Transport + RawStorage>(
 			let commit = Pass1::Commit {
 				mark: None,
 				index: None,
-				judgement: Judgement::without_detection(Verdict::Inconclusive(InconclusiveReason::DecodeFailure), None),
+				judgement: Box::new(Judgement::without_detection(
+					Verdict::Inconclusive(InconclusiveReason::DecodeFailure),
+					None,
+				)),
 				candidate: false,
 				resync: e == EventsError::Desync,
 			};
-			return (commit, None);
+			return (commit, None, None);
 		}
 	};
 	let rebuilt = applied.earlier.as_deref().map(trades_of);
@@ -667,7 +756,8 @@ fn pass1<T: Transport + RawStorage>(
 		}
 		None => cx,
 	};
-	(pass1_judge(t, applied, changes, xt, cx, caches), rebuilt)
+	let (out, lent) = pass1_judge(t, applied, changes, xt, cx, caches, lend);
+	(out, rebuilt, lent)
 }
 
 fn pass1_judge<T: Transport + RawStorage>(
@@ -677,11 +767,14 @@ fn pass1_judge<T: Transport + RawStorage>(
 	xt: &[u8],
 	cx: &GuardCtx,
 	caches: &Caches,
-) -> Pass1 {
+	lend: Option<&LendCtx>,
+) -> (Pass1, Option<Lent>) {
 	let permit_actor = permit::permit_actor(t, H256(POST), xt);
+	let decoded = map_records(&applied.records);
+	let legs: Vec<RawDebtLeg> = decoded.iter().filter_map(|(_, _, leg)| leg.clone()).collect();
 	let cand = with_state(
 		candidate_of(
-			map_records(&applied.records),
+			decoded,
 			applied.ext_index,
 			&caches.protocol,
 			&caches.contracts,
@@ -692,17 +785,22 @@ fn pass1_judge<T: Transport + RawStorage>(
 		&caches.protocol,
 		&caches.contracts,
 	);
+	let lent = lend.and_then(|l| l.screen(t, &cand, &legs));
 	if !is_candidate(&cand) {
-		return Pass1::Commit {
+		let commit = Pass1::Commit {
 			mark: Some(applied.mark),
 			index: Some(applied.ext_index),
-			judgement: Judgement::without_detection(Verdict::Allow(judge::AllowReason::Clean), cand.flows.signer),
+			judgement: Box::new(Judgement::without_detection(
+				Verdict::Allow(judge::AllowReason::Clean),
+				cand.flows.signer,
+			)),
 			candidate: false,
 			resync: false,
 		};
+		return (commit, lent);
 	}
 	let mut pf = Prefetch::new(t, POST);
-	match pf.settle(|p| {
+	let out = match pf.settle(|p| {
 		let plan = plan(p, POST, &cand, cx);
 		let post = read_point(p, POST, &plan);
 		(plan, post)
@@ -718,15 +816,16 @@ fn pass1_judge<T: Transport + RawStorage>(
 			Pass1::Commit {
 				mark: Some(applied.mark),
 				index: Some(applied.ext_index),
-				judgement: Judgement::without_detection(
+				judgement: Box::new(Judgement::without_detection(
 					Verdict::Inconclusive(InconclusiveReason::DecodeFailure),
 					cand.flows.signer,
-				),
+				)),
 				candidate: true,
 				resync: false,
 			}
 		}
-	}
+	};
+	(out, lent)
 }
 
 impl<'a> Session<'a> {
@@ -747,6 +846,9 @@ impl<'a> Session<'a> {
 				shared.config.finalize_reserve,
 				shared.config.block_budget,
 			),
+			prices: None,
+			unscreened: false,
+			monitor: None,
 		}
 	}
 
@@ -755,8 +857,9 @@ impl<'a> Session<'a> {
 	}
 
 	fn mode_str(&self) -> &'static str {
-		match self.effective {
-			Effective::Run { enforce: true } => "hold",
+		match (self.monitor, self.effective) {
+			(Some(source), _) => source,
+			(None, Effective::Run { enforce: true }) => "hold",
 			_ => "shadow",
 		}
 	}
@@ -772,17 +875,19 @@ impl<'a> Session<'a> {
 	) {
 		self.shared.count(j.verdict);
 		// Everything else is only counted: the disk log must stay proportional to holds.
-		if !j.verdict.blocks() {
+		if !j.verdict.blocks() && self.monitor.is_none() {
 			return;
 		}
-		log::warn!(
-			target: LOG_TARGET,
-			"{} {hash:?} at #{}: signer net ${:.2}, pool leak ${:.2}",
-			if self.mode_str() == "hold" { "HOLD" } else { "would hold" },
-			self.number(),
-			j.net.to_dollars(),
-			j.pool_leak().to_dollars(),
-		);
+		if j.verdict.blocks() {
+			log::warn!(
+				target: LOG_TARGET,
+				"{} {hash:?} at #{}: signer net ${:.2}, pool leak ${:.2}",
+				if self.mode_str() == "hold" { "HOLD" } else { "would hold" },
+				self.number(),
+				j.net.to_dollars(),
+				j.pool_leak().to_dollars(),
+			);
+		}
 		self.shared.shadow(shadow::shadow_record(
 			RecordCtx {
 				parent: self.parent,
@@ -815,6 +920,8 @@ impl<'a> Session<'a> {
 		}
 		bb.push(xt)?;
 		self.events.invalidate();
+		self.prices = None;
+		self.unscreened = true;
 		if let Some(r) = reason {
 			self.shared.count(Verdict::Inconclusive(r));
 		}
@@ -874,6 +981,13 @@ where
 				return self.push_unchecked(bb, xt, None);
 			}
 		}
+		let age = {
+			let deferrals = lock(&self.shared.deferrals);
+			if enforce && deferrals.is_deferred(&hash.0, self.number()) {
+				return Ok(GuardOutcome::Skipped);
+			}
+			deferrals.age(&hash.0, self.number())
+		};
 		let Some(caches) = self.caches.clone() else {
 			return self.push_unchecked(bb, xt, Some(InconclusiveReason::UnsupportedRuntime));
 		};
@@ -896,6 +1010,25 @@ where
 		let mut stage_us = StageMicros::default();
 		let xt_bytes = xt.encode();
 		let (parent, number) = (self.parent, self.number());
+		let lending = &self.shared.config.lending.screen;
+		let market = caches.market.as_ref().filter(|_| lending.any());
+		if let Some(market) = market.filter(|_| lending.ceilings.price != Action::Off && self.prices.is_none()) {
+			// The observer hasn't sampled the parent yet: a step it would have seen there must not
+			// be pinned on this block's first transaction.
+			if self.unscreened || lock(&self.shared.watch).sampled_at != self.parent_number {
+				let iso = bb.isolated();
+				let t = transport::ApiTransport::new(&iso, parent, number);
+				self.prices = catch_unwind(AssertUnwindSafe(|| mm::oracle_prices(&t, market, H256(PRE)))).ok();
+				self.shared.bump("lend:pre_read".into());
+			}
+		}
+		let lend = market.map(|market| LendCtx {
+			shared: self.shared,
+			market,
+			number,
+			before: self.prices.as_deref(),
+			age,
+		});
 		let cx = GuardCtx {
 			protocol: &caches.protocol,
 			contracts: &caches.contracts,
@@ -906,42 +1039,53 @@ where
 		let events = &mut self.events;
 		let mut decided = None;
 		let mut rebuilt = None;
+		let mut lent = None;
 		let pushed = bb.push_with(xt.clone(), |iso| {
 			let changes = iso.top_changes(&state::decoded);
 			let t = transport::ApiTransport::new(iso, parent, number);
-			let (out, trades) = catch_unwind(AssertUnwindSafe(|| match changes {
-				Ok(changes) => pass1(&t, events, &transport::changes(changes), &xt_bytes, &cx, &caches),
+			let (out, trades, found) = catch_unwind(AssertUnwindSafe(|| match changes {
+				Ok(changes) => pass1(
+					&t,
+					events,
+					&transport::changes(changes),
+					&xt_bytes,
+					&cx,
+					&caches,
+					lend.as_ref(),
+				),
 				Err(e) => {
 					log::warn!(target: LOG_TARGET, "storage changes read failed: {e:?}");
 					let commit = Pass1::Commit {
 						mark: None,
 						index: None,
-						judgement: Judgement::without_detection(
+						judgement: Box::new(Judgement::without_detection(
 							Verdict::Inconclusive(InconclusiveReason::DecodeFailure),
 							None,
-						),
+						)),
 						candidate: false,
 						resync: false,
 					};
-					(commit, None)
+					(commit, None, None)
 				}
 			}))
 			.unwrap_or_else(|_| {
 				let panicked = Pass1::Commit {
 					mark: None,
 					index: None,
-					judgement: Judgement::without_detection(
+					judgement: Box::new(Judgement::without_detection(
 						Verdict::Inconclusive(InconclusiveReason::GuardPanic),
 						None,
-					),
+					)),
 					candidate: false,
 					resync: false,
 				};
-				(panicked, None)
+				(panicked, None, None)
 			});
-			let keep = matches!(out, Pass1::Commit { .. });
+			let blocked = enforce && found.as_ref().is_some_and(|l: &Lent| l.action >= Action::Defer);
+			let keep = matches!(out, Pass1::Commit { .. }) && !blocked;
 			decided = Some(out);
 			rebuilt = trades;
+			lent = found;
 			keep
 		});
 		let pass1_took = started.elapsed();
@@ -957,6 +1101,13 @@ where
 				"extrinsic guard: pass 1 made no decision".into(),
 			));
 		};
+		if let (Some(lent), Some(market)) = (&lent, &caches.market) {
+			self.shared.observe(Stage::Lend, lent.took);
+			if self.lend_verdict(hash, lent, market, enforce) {
+				return Ok(GuardOutcome::Skipped);
+			}
+		}
+		let post_prices = lent.and_then(|l| l.prices);
 
 		let (mark, cand, plan, post) = match decided {
 			Pass1::Commit {
@@ -974,6 +1125,9 @@ where
 					self.shared.count_resync();
 				}
 				self.record(hash, index, &judgement, candidate, stage_us, resync);
+				if post_prices.is_some() {
+					self.prices = post_prices;
+				}
 				return Ok(GuardOutcome::Pushed);
 			}
 			Pass1::Candidate(read) => {
@@ -1066,6 +1220,9 @@ where
 			self.shared.update_gauges();
 			return Ok(GuardOutcome::Skipped);
 		}
+		if self.payout_verdict(hash, &judgement, age, enforce) {
+			return Ok(GuardOutcome::Skipped);
+		}
 
 		if !self.budget.fits(Instant::now(), self.shared.worst_case(Stage::Repush)) {
 			self.shared.count_stop();
@@ -1083,6 +1240,9 @@ where
 		}
 		self.events.commit(mark);
 		self.acc.commit(&judgement);
+		if post_prices.is_some() {
+			self.prices = post_prices;
+		}
 		self.trades.extend(cand.flows.trades.iter().cloned());
 		self.record(hash, Some(cand.ext_index), &judgement, true, stage_us, false);
 		Ok(GuardOutcome::Pushed)
@@ -1090,18 +1250,21 @@ where
 }
 
 /// Keep the shared caches fresh and prune holds as blocks are imported. Runs on a blocking
-/// thread: a cache load is a few hundred storage reads and EVM calls.
+/// thread: a cache load is a few hundred storage reads and EVM calls. With the monitor on, the
+/// same thread judges, so a block is judged before the observer has learned from it.
 pub async fn run_maintenance<C, B, P>(client: Arc<C>, pool: Arc<P>, shared: Arc<Shared>)
 where
 	B: sc_client_api::Backend<Block>,
 	C: sc_client_api::BlockchainEvents<Block>
 		+ sc_client_api::StorageProvider<Block, B>
+		+ sc_client_api::BlockBackend<Block>
 		+ ProvideRuntimeApi<Block>
+		+ CallApiAt<Block>
 		+ sp_blockchain::HeaderBackend<Block>,
-	C::Api: EthereumRuntimeRPCApi<Block>,
+	C::Api: BlockBuilderApi<Block> + EthereumRuntimeRPCApi<Block>,
 	P: sc_transaction_pool_api::TransactionPool<Block = Block, Hash = H256>,
 {
-	use futures::StreamExt;
+	use futures::{FutureExt, StreamExt};
 
 	let refresh = |hash: H256, number: u32| {
 		let t = transport::ClientTransport::<C, B>::new(&client);
@@ -1109,24 +1272,64 @@ where
 		if let Some(c) = shared.caches.get() {
 			log::info!(
 				target: LOG_TARGET,
-				"caches loaded at #{number}: {} stable pools, {} xyk pools, {} erc20 contracts, {} aTokens",
+				"caches loaded at #{number}: {} stable pools, {} xyk pools, {} erc20 contracts, {} aTokens, \
+				 {} money-market reserves, {} watched contracts",
 				c.protocol.stable_pools.len(), c.protocol.xyk_accounts.len(), c.contracts.len(), c.atoken_of.len(),
+				c.market.as_ref().map_or(0, |m| m.reserves.len()),
+				c.market.as_ref().map_or(0, |m| m.roots.len()),
 			);
+		}
+	};
+	let observe = |hash: H256, number: u32| {
+		let t = transport::ClientTransport::<C, B>::new(&client);
+		if catch_unwind(AssertUnwindSafe(|| lending::observe_block(&shared, &t, hash, number))).is_err() {
+			log::error!(target: LOG_TARGET, "lending observer panicked at #{number}");
 		}
 	};
 	let info = client.info();
 	refresh(info.best_hash, info.best_number);
+	observe(info.best_hash, info.best_number);
 
+	let monitor = shared
+		.config
+		.monitor
+		.then(|| CerebroGuard::new(client.clone(), shared.clone()));
+	let step = |hash: H256, number: u32| {
+		if let Some(guard) = &monitor {
+			monitor::replay(guard, &*pool, hash);
+		}
+		observe(hash, number);
+	};
+	let mut arrivals = match &monitor {
+		Some(_) => pool.import_notification_stream().boxed(),
+		None => futures::stream::pending().boxed(),
+	}
+	.fuse();
 	let mut imports = client.import_notification_stream();
-	while let Some(n) = imports.next().await {
-		if !n.is_new_best {
-			continue;
+	loop {
+		futures::select! {
+			n = imports.next() => {
+				let Some(n) = n else { break };
+				if !n.is_new_best {
+					continue;
+				}
+				let number = *sp_runtime::traits::Header::number(&n.header);
+				if shared.caches.due(number, shared.config.cache_refresh) {
+					refresh(n.hash, number);
+				}
+				shared.prune(number, |h| pool.ready_transaction(h).is_some());
+				// After a reorganisation the blocks under the new best one were never best when imported.
+				for b in n.tree_route.iter().flat_map(|r| r.enacted()) {
+					step(b.hash, b.number);
+				}
+				step(n.hash, number);
+			},
+			arrived = arrivals.next() => {
+				let (Some(guard), Some(_)) = (&monitor, arrived) else { continue };
+				while arrivals.next().now_or_never().flatten().is_some() {}
+				monitor::pending(guard, &*pool);
+			},
 		}
-		let number = *sp_runtime::traits::Header::number(&n.header);
-		if shared.caches.due(number, shared.config.cache_refresh) {
-			refresh(n.hash, number);
-		}
-		shared.prune(number, |h| pool.ready_transaction(h).is_some());
 	}
 }
 
@@ -1134,25 +1337,119 @@ where
 mod tests {
 	use super::*;
 
-	fn shared(mode: GuardMode) -> Shared {
-		Shared::new(
-			GuardConfig {
-				mode,
-				thresholds: Thresholds {
-					min_usd: Usd6::from_dollars(50.0),
-					min_pool_leak: Usd6::from_dollars(100.0),
-					min_block_usd: Usd6::from_dollars(200.0),
-					min_block_pool_leak: Usd6::from_dollars(500.0),
-					pool_leak_epsilon_bps: 1,
-				},
-				finalize_reserve: None,
-				block_budget: None,
-				cache_refresh: 300,
-				ban_seconds: 1800,
+	pub(super) fn config(mode: GuardMode) -> GuardConfig {
+		GuardConfig {
+			mode,
+			monitor: false,
+			thresholds: Thresholds {
+				min_usd: Usd6::from_dollars(50.0),
+				min_pool_leak: Usd6::from_dollars(100.0),
+				min_block_usd: Usd6::from_dollars(200.0),
+				min_block_pool_leak: Usd6::from_dollars(500.0),
+				pool_leak_epsilon_bps: 1,
 			},
-			None,
-			None,
-		)
+			finalize_reserve: None,
+			block_budget: None,
+			cache_refresh: 300,
+			ban_seconds: 1800,
+			lending: LendingConfig::off(),
+			outside: Default::default(),
+		}
+	}
+
+	fn shared(mode: GuardMode) -> Shared {
+		Shared::new(config(mode), None, None)
+	}
+
+	fn shared_outside(mode: GuardMode, outside: Action) -> Shared {
+		let mut config = config(mode);
+		config.lending.screen.ceilings.outside = outside;
+		Shared::new(config, None, None)
+	}
+
+	fn recorded(name: &str, monitor: Option<&'static str>) -> String {
+		let dir = std::env::temp_dir().join(format!("cerebro-guard-{name}-{}", std::process::id()));
+		let shared = Shared::new(config(GuardMode::Shadow), Some(&dir), None);
+		let mut session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: false });
+		session.monitor = monitor;
+		let clean = Judgement::without_detection(Verdict::Allow(judge::AllowReason::Clean), None);
+
+		session.record(
+			&H256::repeat_byte(3),
+			Some(2),
+			&clean,
+			false,
+			StageMicros::default(),
+			false,
+		);
+
+		let lines = std::fs::read_to_string(dir.join("cerebro-guard").join("shadow.jsonl")).unwrap();
+		std::fs::remove_dir_all(&dir).unwrap();
+		lines
+	}
+
+	#[test]
+	fn session_should_record_clean_judgement_under_its_source_when_started_by_the_monitor() {
+		let lines = recorded("monitor", Some("block"));
+		let record: serde_json::Value = serde_json::from_str(lines.trim_end()).unwrap();
+
+		assert_eq!(record["mode"], "block");
+		assert_eq!(record["verdict"], "allow");
+		assert_eq!(record["reason"], "clean");
+		assert_eq!(record["number"], 100);
+		assert_eq!(record["index"], 2);
+		assert_eq!(record["would_hold"], false);
+	}
+
+	#[test]
+	fn session_should_not_record_clean_judgement_when_proposing() {
+		assert_eq!(recorded("proposal", None), "");
+	}
+
+	// Guards behaviour that predates the monitor: a record-only session names what it would do.
+	#[test]
+	fn lend_verdict_should_record_would_hold_and_keep_the_transaction_when_not_enforcing() {
+		use cerebro_core::lending::{Action, Finding, Gain, GainSource, Zone};
+
+		let dir = std::env::temp_dir().join(format!("cerebro-guard-would-hold-{}", std::process::id()));
+		let shared = Shared::new(config(GuardMode::Shadow), Some(&dir), None);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: false });
+		let lent = lending::Lent {
+			findings: vec![Finding::Gain {
+				account: [7; 32],
+				source: GainSource::Payout,
+				gain: Gain {
+					gain: 20_000.0,
+					stake: 0.0,
+				},
+				zone: Zone::Alarming,
+				position: None,
+			}],
+			prices: None,
+			action: Action::Hold,
+			actor: Some([9; 32]),
+			age: None,
+			took: Duration::ZERO,
+		};
+
+		let kept_out = session.lend_verdict(&H256::repeat_byte(3), &lent, &Default::default(), false);
+
+		let lines = std::fs::read_to_string(dir.join("cerebro-guard").join("audit.jsonl")).unwrap();
+		std::fs::remove_dir_all(&dir).unwrap();
+		let record: serde_json::Value = serde_json::from_str(lines.trim_end()).unwrap();
+		assert!(!kept_out);
+		assert_eq!(record["action"], "would_hold");
+		assert_eq!(record["block"], 100);
+		assert_eq!(lock(&shared.stats).counters["lend:would_hold:gain"], 1);
+	}
+
+	#[test]
+	fn guard_config_should_enable_monitor_when_flag_is_set() {
+		let off = <Cli as clap::Parser>::parse_from(["node"]);
+		let on = <Cli as clap::Parser>::parse_from(["node", "--cerebro-guard-monitor"]);
+
+		assert!(!GuardConfig::from_cli(&off.guard, 1800).unwrap().monitor);
+		assert!(GuardConfig::from_cli(&on.guard, 1800).unwrap().monitor);
 	}
 
 	fn ctx(deadline_in: Duration) -> GuardContext<Block> {
@@ -1187,7 +1484,7 @@ mod tests {
 	#[test]
 	fn guard_config_should_hold_on_any_pool_leak_when_flags_are_unset() {
 		let cli = <Cli as clap::Parser>::parse_from(["node"]);
-		let config = GuardConfig::from_cli(&cli.guard, 1800);
+		let config = GuardConfig::from_cli(&cli.guard, 1800).unwrap();
 		let th = config.thresholds;
 
 		assert_eq!(config.mode, GuardMode::Hold);
@@ -1353,5 +1650,213 @@ mod tests {
 		fn assert_send<T: Send>() {}
 		assert_send::<Session<'static>>();
 		assert_send::<Box<dyn GuardSession<Block, crate::service::ParachainClient, H256> + Send>>();
+	}
+
+	fn degraded_delay(action: Action, state: cerebro_core::lending::QuoteState) -> lending::Lent {
+		use cerebro_core::lending::{Finding, OutsideQuote, Side, Zone};
+
+		lending::Lent {
+			findings: vec![Finding::Outside {
+				user: [9; 20],
+				reserve: [1; 20],
+				side: Side::Collateral,
+				amount: 1.0,
+				oracle: 140.0,
+				quote: OutsideQuote {
+					usd: 100.0,
+					state,
+					age_secs: 900,
+					observed_at: Some(1_797_621_382),
+				},
+				zone: Zone::Suspicious,
+			}],
+			prices: None,
+			action,
+			actor: Some([9; 32]),
+			age: None,
+			took: Duration::ZERO,
+		}
+	}
+
+	#[test]
+	fn refetch_should_be_signalled_when_monitor_would_defer() {
+		use cerebro_core::lending::QuoteState;
+		use futures::FutureExt;
+
+		let shared = shared_outside(GuardMode::Shadow, Action::Hold);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: false });
+
+		let kept_out = session.lend_verdict(
+			&H256::repeat_byte(3),
+			&degraded_delay(Action::Defer, QuoteState::Degraded),
+			&Default::default(),
+			false,
+		);
+
+		assert!(!kept_out);
+		let counters = lock(&shared.stats).counters.clone();
+		assert_eq!(counters.get("outside:refetch:signalled"), Some(&1));
+		assert_eq!(counters.get("lend:would_defer:outside"), Some(&1));
+		assert!(shared.refetch.notified().now_or_never().is_some());
+	}
+
+	#[test]
+	fn refetch_should_not_block_judgement_when_requested() {
+		use cerebro_core::lending::QuoteState;
+		use futures::FutureExt;
+
+		let shared = shared_outside(GuardMode::Hold, Action::Hold);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: true });
+		let hash = H256::repeat_byte(4);
+
+		let started = Instant::now();
+		let kept_out = session.lend_verdict(
+			&hash,
+			&degraded_delay(Action::Defer, QuoteState::Degraded),
+			&Default::default(),
+			true,
+		);
+
+		assert!(kept_out);
+		assert!(started.elapsed() < Duration::from_secs(1));
+		assert_eq!(lock(&shared.deferrals).age(&hash.0, 100), Some(0));
+		assert!(shared.refetch.notified().now_or_never().is_some());
+	}
+
+	#[test]
+	fn refetch_should_not_be_signalled_when_the_delay_does_not_rest_on_a_degraded_quote() {
+		use cerebro_core::lending::QuoteState;
+		use futures::FutureExt;
+
+		let shared = shared_outside(GuardMode::Hold, Action::Hold);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: true });
+
+		for (i, lent) in [
+			degraded_delay(Action::Defer, QuoteState::Fresh),
+			degraded_delay(Action::Hold, QuoteState::Degraded),
+			degraded_delay(Action::Flag, QuoteState::Degraded),
+		]
+		.iter()
+		.enumerate()
+		{
+			session.lend_verdict(&H256::repeat_byte(10 + i as u8), lent, &Default::default(), true);
+		}
+
+		assert_eq!(lock(&shared.stats).counters.get("outside:refetch:signalled"), None);
+		assert!(shared.refetch.notified().now_or_never().is_none());
+	}
+
+	#[test]
+	fn refetch_should_not_be_signalled_when_outside_rule_may_only_flag() {
+		use cerebro_core::lending::QuoteState;
+		use futures::FutureExt;
+
+		let shared = shared_outside(GuardMode::Hold, Action::Flag);
+		let session = Session::new(&shared, ctx(Duration::from_secs(2)), Effective::Run { enforce: true });
+
+		session.lend_verdict(
+			&H256::repeat_byte(5),
+			&degraded_delay(Action::Defer, QuoteState::Degraded),
+			&Default::default(),
+			true,
+		);
+
+		assert_eq!(lock(&shared.stats).counters.get("outside:refetch:signalled"), None);
+		assert!(shared.refetch.notified().now_or_never().is_none());
+	}
+
+	#[test]
+	fn guard_config_should_default_outside_rule_to_hold_on_coingecko() {
+		let cli = <Cli as clap::Parser>::parse_from(["node"]);
+
+		let config = GuardConfig::from_cli(&cli.guard, 1800).unwrap();
+
+		let screen = config.lending.screen;
+		assert_eq!(screen.ceilings.outside, Action::Hold);
+		assert_eq!(screen.limits.outside_margin, 1.3);
+		assert_eq!(
+			screen.windows,
+			cerebro_hydration::quotes::Windows {
+				fresh_secs: 720,
+				max_age_secs: 1_800,
+			}
+		);
+		assert_eq!(config.outside, outside::OutsideConfig::default());
+	}
+
+	#[test]
+	fn guard_config_should_take_outside_flags_when_they_are_given() {
+		let cli = <Cli as clap::Parser>::parse_from([
+			"node",
+			"--cerebro-guard-lend-outside",
+			"flag",
+			"--cerebro-guard-outside-margin",
+			"1.5",
+			"--cerebro-guard-outside-interval-secs",
+			"300",
+			"--cerebro-guard-outside-fresh-secs",
+			"400",
+			"--cerebro-guard-outside-max-age-secs",
+			"900",
+			"--cerebro-guard-outside-refetch-secs",
+			"120",
+		]);
+
+		let config = GuardConfig::from_cli(&cli.guard, 1800).unwrap();
+
+		assert_eq!(config.lending.screen.ceilings.outside, Action::Flag);
+		assert_eq!(config.lending.screen.limits.outside_margin, 1.5);
+		assert_eq!(
+			(
+				config.lending.screen.windows.fresh_secs,
+				config.lending.screen.windows.max_age_secs
+			),
+			(400, 900)
+		);
+		assert_eq!(
+			(config.outside.interval, config.outside.refetch),
+			(Duration::from_secs(300), Some(Duration::from_secs(120)))
+		);
+	}
+
+	#[test]
+	fn start_should_fail_when_feed_name_is_unknown() {
+		let cli = <Cli as clap::Parser>::parse_from(["node", "--cerebro-guard-outside-feed", "nope"]);
+
+		assert_eq!(
+			GuardConfig::from_cli(&cli.guard, 1800).err().as_deref(),
+			Some("unknown --cerebro-guard-outside-feed nope")
+		);
+	}
+
+	#[test]
+	fn start_should_fail_when_margin_or_windows_are_out_of_order() {
+		for args in [
+			&["--cerebro-guard-outside-margin", "1.0"][..],
+			&["--cerebro-guard-outside-margin", "NaN"],
+			&["--cerebro-guard-outside-interval-secs", "0"],
+			&["--cerebro-guard-outside-interval-secs", "800"],
+			&["--cerebro-guard-outside-fresh-secs", "1800"],
+			&["--cerebro-guard-outside-refetch-secs", "0"],
+		] {
+			let cli = <Cli as clap::Parser>::parse_from(std::iter::once("node").chain(args.iter().copied()));
+
+			assert!(GuardConfig::from_cli(&cli.guard, 1800).is_err(), "{args:?}");
+		}
+	}
+
+	#[test]
+	fn start_should_fail_when_given_map_file_is_invalid() {
+		let path = std::env::temp_dir().join(format!("cerebro-bad-map-{}.json", std::process::id()));
+		std::fs::write(&path, "{ not json").unwrap();
+		let bad = <Cli as clap::Parser>::parse_from(["node", "--cerebro-guard-outside-map", path.to_str().unwrap()]);
+		let missing =
+			<Cli as clap::Parser>::parse_from(["node", "--cerebro-guard-outside-map", "/nonexistent/map.json"]);
+
+		let bad = GuardConfig::from_cli(&bad.guard, 1800);
+		std::fs::remove_file(&path).unwrap();
+
+		assert!(bad.err().is_some_and(|e| e.starts_with("--cerebro-guard-outside-map ")));
+		assert!(GuardConfig::from_cli(&missing.guard, 1800).is_err());
 	}
 }

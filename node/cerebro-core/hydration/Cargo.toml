@@ -1,6 +1,6 @@
 [package]
 name = "cerebro-hydration"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Hydration chain adapter: runtime-event decode, storage plumbing, reader-trait impls"
@@ -21,6 +21,8 @@ pallet-xyk-liquidity-mining = { workspace = true, features = ["std"] }
 pallet-route-executor = { workspace = true, features = ["std"] }
 pallet-currencies = { workspace = true, features = ["std"] }
 pallet-staking = { workspace = true, features = ["std"] }
+pallet-gigahdx = { workspace = true, features = ["std"] }
+pallet-gigahdx-rewards = { workspace = true, features = ["std"] }
 pallet-otc = { workspace = true, features = ["std"] }
 pallet-ema-oracle = { workspace = true, features = ["std"] }
 pallet-asset-registry = { workspace = true, features = ["std"] }
@@ -37,8 +39,10 @@ frame-system = { workspace = true, features = ["std"] }
 frame-support = { workspace = true, features = ["std"] }
 fp-evm = { workspace = true, features = ["std"] }
 pallet-evm = { workspace = true, features = ["std"] }
+pallet-ethereum = { workspace = true, features = ["std"] }
 fp-self-contained = { workspace = true, features = ["std"] }
 orml-tokens = { workspace = true, features = ["std"] }
+polkadot-xcm = { workspace = true, features = ["std"] }
 
 primitive-types = { workspace = true, features = ["std"] }
 codec = { workspace = true, features = ["std"] }

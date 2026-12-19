@@ -22,6 +22,14 @@ pub fn evm_address(account: &AccountId) -> EvmAddress {
 	h
 }
 
+/// The account an EVM address acts as when no substrate account is bound to it.
+pub fn evm_account(address: &EvmAddress) -> AccountId {
+	let mut a = [0u8; 32];
+	a[..4].copy_from_slice(b"ETH\0");
+	a[4..24].copy_from_slice(address);
+	a
+}
+
 /// A flow-graph entity node — the classification result for an account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entity {
