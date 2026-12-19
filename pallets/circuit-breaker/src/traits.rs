@@ -11,6 +11,11 @@ pub trait AssetDepositLimiter<AccountId, AssetId, Balance> {
 	type OnLimitReached: Happened<AssetId>;
 	type OnLockdownDeposit: Handler<(AssetId, AccountId, Balance)>;
 	type OnDepositRelease: Handler<(AssetId, AccountId)>;
+
+	/// Minimum receipt for this excess. The caller caps it at the incoming deposit.
+	fn required_receipt_amount(_asset_id: AssetId, _who: &AccountId, excess: Balance) -> Balance {
+		excess
+	}
 }
 
 pub struct NoDepositLimit<T>(PhantomData<T>);

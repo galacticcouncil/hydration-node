@@ -11,8 +11,9 @@ use frame_support::traits::{
 
 use hydradx_traits::circuit_breaker::AssetWithdrawHandler;
 use hydradx_traits::{BoundErc20, Inspect};
-use orml_traits::currency::OnTransfer;
+use orml_traits::currency::{OnDeposit, OnTransfer};
 use orml_traits::{Handler, MultiCurrency};
+use orml_utilities::with_transaction_result;
 #[cfg(any(feature = "try-runtime", test))]
 use sp_runtime::traits::Zero;
 use sp_runtime::traits::{CheckedSub, Get};
@@ -258,19 +259,26 @@ where
 		who: &T::AccountId,
 		amount: Self::Balance,
 	) -> Result<Self::Balance, DispatchError> {
+		let is_bound_erc20 = asset != T::GetNativeCurrencyId::get() && T::BoundErc20::contract_address(asset).is_some();
 		let result = if asset == T::GetNativeCurrencyId::get() {
 			<T::NativeCurrency as fungible::Mutate<T::AccountId>>::mint_into(who, amount.into()).into()
 		} else {
 			match T::BoundErc20::contract_address(asset) {
-				Some(contract) => {
+				Some(contract) => with_transaction_result(|| {
 					let old_balance = Self::balance(asset, who);
 					T::Erc20Currency::deposit(contract, who, amount)?;
 					let new_balance = Self::balance(asset, who);
 					let minted = new_balance
 						.checked_sub(&old_balance)
 						.ok_or(crate::Error::<T>::DepositFailed)?;
+					T::BoundErc20DepositHandler::on_deposit(asset, who, amount)?;
+					<T::EgressHandler as AssetWithdrawHandler<
+						T::AccountId,
+						CurrencyIdOf<T>,
+						BalanceOf<T>,
+					>>::OnDeposit::handle(&(asset, amount, Some(who.clone())))?;
 					Ok(minted)
-				}
+				}),
 				None => {
 					<T::MultiCurrency as fungibles::Mutate<T::AccountId>>::mint_into(asset.into(), who, amount.into())
 						.into()
@@ -278,7 +286,7 @@ where
 			}
 		};
 
-		if result.is_ok() {
+		if result.is_ok() && !is_bound_erc20 {
 			<T::EgressHandler as AssetWithdrawHandler<T::AccountId, CurrencyIdOf<T>, BalanceOf<T>>>::OnDeposit::handle(
 				&(asset, amount, Some(who.clone())),
 			)?;

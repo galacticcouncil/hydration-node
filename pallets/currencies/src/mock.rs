@@ -260,6 +260,7 @@ impl Config for Runtime {
 	type GetNativeCurrencyId = GetNativeCurrencyId;
 	type RegistryInspect = TestBoundErc20;
 	type EgressHandler = MockEgressHandler<Runtime>;
+	type BoundErc20DepositHandler = ();
 	type BoundErc20TransferMaxWeight = ();
 	type WeightInfo = ();
 }
