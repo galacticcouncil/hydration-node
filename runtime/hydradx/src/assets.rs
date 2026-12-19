@@ -197,6 +197,19 @@ impl AssetDepositLimiter<AccountId, AssetId, Balance> for DepositCircuitBreaker 
 	type OnLimitReached = ();
 	type OnLockdownDeposit = OnLockdownDepositHandler;
 	type OnDepositRelease = OnDepositReleaseHandler;
+
+	fn required_receipt_amount(asset: AssetId, who: &AccountId, excess: Balance) -> Balance {
+		// The receipt is an ORML token account, with a different minimum from the contract balance.
+		let ed = Tokens::minimum_balance(asset);
+		if excess >= ed
+			|| orml_tokens::Accounts::<Runtime>::contains_key(who, asset)
+			|| <Runtime as orml_tokens::Config>::DustRemovalWhitelist::contains(who)
+		{
+			excess
+		} else {
+			ed
+		}
+	}
 }
 
 pub struct BannedAssetCheck;

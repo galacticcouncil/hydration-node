@@ -3,19 +3,19 @@ use crate::erc20::{bind_erc20, deploy_token_contract};
 use crate::polkadot_test_net::*;
 use frame_support::pallet_prelude::Pays;
 use frame_support::storage::with_transaction;
-use frame_support::traits::ExistenceRequirement;
+use frame_support::traits::{fungibles::Mutate as _, ExistenceRequirement, OnInitialize};
 use frame_support::{assert_noop, assert_ok};
 use frame_system::RawOrigin;
 use hydradx_runtime::evm::Erc20Currency;
-use hydradx_runtime::Router;
 use hydradx_runtime::RuntimeOrigin;
+use hydradx_runtime::{Alternative, MultiTransactionPayment, ReserveAccount, Router, Runtime, RuntimeCall, System};
 use hydradx_runtime::{AssetRegistry, CircuitBreaker, Currencies, DepositCircuitBreakerNamedReserveId, Omnipool};
 use orml_traits::MultiCurrency;
 use orml_traits::{MultiReservableCurrency, NamedMultiReservableCurrency};
 use primitives::constants::time::DAYS;
 use primitives::{AssetId, Balance};
-use sp_runtime::Permill;
 use sp_runtime::TransactionOutcome;
+use sp_runtime::{FixedU128, Permill};
 use xcm_emulator::TestExt;
 
 #[test]
@@ -56,6 +56,133 @@ fn contract_bound_deposit_should_lock_accumulated_excess_when_split_deposits_cro
 			CircuitBreaker::asset_lockdown_state(asset),
 			Some(pallet_circuit_breaker::types::LockdownStatus::Locked(_))
 		));
+	});
+}
+
+fn with_limited_contract(holding: Balance, test: impl FnOnce(AssetId, AccountId)) {
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		let asset = bind_erc20(deploy_token_contract());
+		assert_ok!(update_ed(asset, 10));
+		assert_ok!(update_deposit_limit(asset, 100));
+		assert_ok!(MultiTransactionPayment::add_currency(
+			RuntimeOrigin::root(),
+			asset,
+			FixedU128::from(1)
+		));
+		MultiTransactionPayment::on_initialize(System::block_number());
+		assert_ok!(Currencies::withdraw(
+			asset,
+			&ALICE.into(),
+			holding,
+			ExistenceRequirement::AllowDeath
+		));
+		test(asset, BOB.into());
+	});
+}
+
+fn deposit_receipt(asset: AssetId, who: &AccountId) -> Balance {
+	Currencies::reserved_balance_named(&DepositCircuitBreakerNamedReserveId::get(), asset, who)
+}
+
+fn execute_bound_transfer(asset: AssetId, amount: Balance) -> Outcome {
+	use polkadot_xcm::v5::prelude::{All, DepositAsset, Wild, WithdrawAsset, Xcm};
+	type Executor = <Runtime as pallet_xcm::Config>::XcmExecutor;
+
+	let account = |id| Location::new(0, [Junction::AccountId32 { id, network: None }]);
+	let token: Asset = (AssetRegistry::locations(asset).unwrap().0, amount).into();
+	let message = Xcm::<RuntimeCall>(vec![
+		WithdrawAsset(token.into()),
+		DepositAsset {
+			assets: Wild(All),
+			beneficiary: account(BOB),
+		},
+	]);
+	let weight = Weight::from_parts(500_000_000_000, 3_000_000);
+	Executor::prepare_and_execute(account(ALICE), message, &mut [1; 32], weight, weight)
+}
+
+fn trapped_assets() -> Vec<polkadot_xcm::VersionedAssets> {
+	System::read_events_for_pallet::<pallet_xcm::Event<Runtime>>()
+		.into_iter()
+		.filter_map(|event| match event {
+			pallet_xcm::Event::AssetsTrapped { assets, .. } => Some(assets),
+			_ => None,
+		})
+		.collect()
+}
+
+#[test]
+fn contract_bound_xcm_should_create_a_releasable_receipt_when_excess_is_below_ed() {
+	with_limited_contract(1, |asset, beneficiary| {
+		assert_ok!(Currencies::deposit(asset, &beneficiary, 1));
+		assert_eq!(CircuitBreaker::non_issuance_deposit_amount(asset), 1);
+		let before = Currencies::free_balance(asset, &ALICE.into());
+
+		assert_ok!(execute_bound_transfer(asset, 100).ensure_complete());
+
+		assert!(trapped_assets().is_empty());
+		assert_eq!(Currencies::free_balance(asset, &ALICE.into()), before - 100);
+		assert_eq!(Currencies::free_balance(asset, &Alternative::get()), 0);
+		assert_eq!(Currencies::free_balance(asset, &beneficiary), 91);
+		assert_eq!(deposit_receipt(asset, &beneficiary), 10);
+		assert_eq!(Currencies::free_balance(asset, &ReserveAccount::get()), 10);
+
+		go_to_block(System::block_number() + DAYS);
+		assert_ok!(CircuitBreaker::release_deposit(
+			RuntimeOrigin::signed(CHARLIE.into()),
+			beneficiary.clone(),
+			asset
+		));
+		assert_eq!(Currencies::free_balance(asset, &beneficiary), 101);
+		assert_eq!(deposit_receipt(asset, &beneficiary), 0);
+		assert_eq!(Currencies::free_balance(asset, &ReserveAccount::get()), 0);
+	});
+}
+
+#[test]
+fn contract_bound_xcm_should_trap_only_the_incoming_amount_when_it_cannot_fund_a_receipt() {
+	use orml_tokens::Error::ExistentialDeposit;
+	use pallet_currencies::fungibles::FungibleCurrencies;
+
+	with_limited_contract(102, |asset, beneficiary| {
+		assert_ok!(Currencies::deposit(asset, &beneficiary, 92));
+		let state = CircuitBreaker::asset_lockdown_state(asset);
+		let token: Asset = (AssetRegistry::locations(asset).unwrap().0, 9u128).into();
+
+		assert_noop!(
+			Currencies::deposit(asset, &beneficiary, 9),
+			ExistentialDeposit::<Runtime>
+		);
+		assert_noop!(
+			FungibleCurrencies::<Runtime>::mint_into(asset, &beneficiary, 9),
+			ExistentialDeposit::<Runtime>
+		);
+		assert!(matches!(execute_bound_transfer(asset, 9), Outcome::Incomplete { .. }));
+
+		assert_eq!(trapped_assets(), vec![polkadot_xcm::VersionedAssets::V5(token.into())]);
+		assert_eq!(Currencies::free_balance(asset, &beneficiary), 92);
+		assert_eq!(Currencies::free_balance(asset, &ReserveAccount::get()), 0);
+		assert_eq!(CircuitBreaker::non_issuance_deposit_amount(asset), 92);
+		assert_eq!(CircuitBreaker::asset_lockdown_state(asset), state);
+
+		assert_ok!(Currencies::deposit(asset, &beneficiary, 10));
+		assert_eq!(deposit_receipt(asset, &beneficiary), 10);
+	});
+}
+
+#[test]
+fn contract_bound_deposit_should_lock_only_the_excess_when_a_receipt_exists() {
+	with_limited_contract(203, |asset, beneficiary| {
+		assert_ok!(Currencies::deposit(asset, &beneficiary, 101));
+		assert_eq!(deposit_receipt(asset, &beneficiary), 10);
+		assert_ok!(Currencies::deposit(asset, &beneficiary, 1));
+		assert_eq!(deposit_receipt(asset, &beneficiary), 11);
+
+		go_to_block(System::block_number() + DAYS);
+		assert_ok!(Currencies::deposit(asset, &beneficiary, 101));
+		assert_eq!(deposit_receipt(asset, &beneficiary), 12);
+		assert_eq!(Currencies::free_balance(asset, &beneficiary), 191);
 	});
 }
 
@@ -550,7 +677,7 @@ use hydradx_runtime::origins::Origin;
 use hydradx_traits::AssetKind;
 use hydradx_traits::Create;
 use polkadot_xcm::opaque::lts::WeightLimit;
-use polkadot_xcm::v5::{Junction, Location};
+use polkadot_xcm::v5::{Asset, ExecuteXcm, Junction, Location, Outcome};
 use primitives::constants::currency::UNITS;
 
 #[test]

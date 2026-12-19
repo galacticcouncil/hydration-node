@@ -210,7 +210,8 @@ impl<T: Config> NonIssuanceDepositFuse<T> {
 		lockdown_expired: bool,
 	) -> sp_runtime::DispatchResult {
 		if amount > context.limit {
-			let to_lock = amount.saturating_sub(context.limit);
+			let excess = amount.saturating_sub(context.limit);
+			let to_lock = T::DepositLimiter::required_receipt_amount(currency_id, who, excess).min(amount);
 			Pallet::<T>::do_lock_deposit(who, currency_id, to_lock)?;
 			Pallet::<T>::do_lockdown_asset(currency_id, context.lockdown_until)?;
 		} else {
@@ -237,7 +238,7 @@ impl<T: Config> NonIssuanceDepositFuse<T> {
 
 		if total_increase > context.limit {
 			let excess = total_increase.saturating_sub(context.limit);
-			let to_lock = if excess > amount { amount } else { excess };
+			let to_lock = T::DepositLimiter::required_receipt_amount(currency_id, who, excess).min(amount);
 			Pallet::<T>::do_lock_deposit(who, currency_id, to_lock)?;
 			Pallet::<T>::do_lockdown_asset(currency_id, context.lockdown_until)?;
 		} else {
