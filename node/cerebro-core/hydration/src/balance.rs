@@ -150,7 +150,7 @@ fn resolve_atoken_contract<T: Transport>(api: &T, asset: AssetId, at: H256) -> O
 	Some(raw.and_then(|raw| location_account_key20(&raw)))
 }
 
-fn asset_location_key(asset: AssetId) -> Vec<u8> {
+pub(crate) fn asset_location_key(asset: AssetId) -> Vec<u8> {
 	let mut key = Vec::with_capacity(48);
 	key.extend_from_slice(&twox_128(b"AssetRegistry"));
 	key.extend_from_slice(&twox_128(b"AssetLocations"));

@@ -7,7 +7,7 @@ use cerebro_core::accounts::ProtocolAccounts;
 use cerebro_core::{AccountId, AssetId};
 use sp_core::hashing::{blake2_256, twox_128};
 use sp_core::H256;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Build the protocol-account sets from chain state at `at`.
 pub fn fetch<T: Transport>(api: &T, at: H256) -> Result<ProtocolAccounts, String> {
@@ -43,7 +43,24 @@ pub fn fetch<T: Transport>(api: &T, at: H256) -> Result<ProtocolAccounts, String
 		stable_pools,
 		xyk_accounts,
 		omnipool_account,
+		bonds: Default::default(),
 	})
+}
+
+/// Every registered bond with the asset it is redeemed for, for [`ProtocolAccounts::bonds`].
+pub fn bonds<T: Transport>(api: &T, at: H256) -> Result<BTreeMap<AssetId, AssetId>, String> {
+	// `Bonds` keys end in the bond's asset id; the value starts with the underlying's.
+	let keys = api.storage_keys(&prefix("Bonds", "Bonds"), at.0)?;
+	let values = api.storage_many(&keys, at.0)?;
+	Ok(keys
+		.iter()
+		.zip(values)
+		.filter_map(|(key, value)| {
+			let bond = key.get(key.len().checked_sub(4)?..)?.try_into().ok()?;
+			let underlying = value?.get(..4)?.try_into().ok()?;
+			Some((AssetId::from_le_bytes(bond), AssetId::from_le_bytes(underlying)))
+		})
+		.collect())
 }
 
 fn stableswap_pool_account(pool_id: AssetId) -> AccountId {
@@ -57,4 +74,41 @@ fn prefix(pallet: &str, item: &str) -> Vec<u8> {
 	k.extend_from_slice(&twox_128(pallet.as_bytes()));
 	k.extend_from_slice(&twox_128(item.as_bytes()));
 	k
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use cerebro_core::BlockHash;
+	use codec::Encode;
+
+	struct Chain(BTreeMap<Vec<u8>, Vec<u8>>);
+
+	impl Transport for Chain {
+		fn storage_many(&self, keys: &[Vec<u8>], _at: BlockHash) -> Result<Vec<Option<Vec<u8>>>, String> {
+			Ok(keys.iter().map(|k| self.0.get(k).cloned()).collect())
+		}
+		fn evm_view(&self, _to: [u8; 20], _data: &[u8], _at: BlockHash) -> Result<Vec<u8>, String> {
+			Err("no evm".into())
+		}
+		fn storage_keys(&self, prefix: &[u8], _at: BlockHash) -> Result<Vec<Vec<u8>>, String> {
+			Ok(self.0.keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+		}
+		fn block_number(&self, _at: BlockHash) -> Result<u32, String> {
+			Ok(1)
+		}
+	}
+
+	#[test]
+	fn bonds_should_map_bond_to_its_underlying_when_bonds_are_registered() {
+		let (bond, underlying, maturity): (AssetId, AssetId, u64) = (1_000_100, 10, 1_800_000_000_000);
+		let mut key = prefix("Bonds", "Bonds");
+		key.extend(sp_core::hashing::blake2_128(&bond.encode()));
+		key.extend(bond.encode());
+		let chain = Chain([(key, (underlying, maturity).encode())].into());
+
+		let bonds = bonds(&chain, H256::zero()).expect("reads");
+
+		assert_eq!(bonds, BTreeMap::from([(bond, underlying)]));
+	}
 }

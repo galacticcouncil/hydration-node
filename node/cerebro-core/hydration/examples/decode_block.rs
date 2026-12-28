@@ -55,7 +55,7 @@ fn main() {
 			}
 			ChainEvent::DcaStarted { .. } | ChainEvent::DcaClosed { .. } => n_dca += 1,
 			ChainEvent::Liquidity => n_lp += 1,
-			ChainEvent::Notable(_) | ChainEvent::Inert => {}
+			ChainEvent::Notable(_) | ChainEvent::EvmSender { .. } | ChainEvent::Inert => {}
 		}
 	}
 	println!(
