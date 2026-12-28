@@ -9,17 +9,19 @@ use crate::{
 	pallet, Error, Event, Route, BASE_UNSIGNED_LIQUIDATION_PRIORITY, MAX_UNSIGNED_LIQUIDATION_LIFETIME,
 	MAX_UNSIGNED_LIQUIDATION_PRIORITY,
 };
-use codec::Encode;
+use codec::{Decode, Encode};
 use frame_support::dispatch::{DispatchResultWithPostInfo, GetDispatchInfo};
 use frame_support::pallet_prelude::{InvalidTransaction, TransactionSource};
 use frame_support::weights::Weight;
 use frame_support::{assert_noop, assert_ok};
+use hydradx_traits::evm::Erc20Encoding;
 use hydradx_traits::{
 	evm::InspectEvmAccounts,
 	router::{AssetPair, PoolType, RouteProvider, Trade},
 };
 use orml_traits::parameters::sp_runtime::BoundedVec;
 use orml_traits::MultiCurrency;
+use sp_core::H256;
 use sp_runtime::traits::Dispatchable;
 
 pub fn expect_last_events(e: Vec<RuntimeEvent>) {
@@ -613,6 +615,10 @@ fn gas_budgets(count: u64) -> Weight {
 	Weight::from_parts(1_000_000, 250_000).saturating_mul(count)
 }
 
+fn poke_allowance() -> Weight {
+	Weight::from_parts(400_000, 100_000)
+}
+
 fn bind_liquidation_accounts() {
 	assert_ok!(Liquidation::set_borrowing_contract(
 		RuntimeOrigin::root(),
@@ -639,27 +645,31 @@ fn liquidate_hdx_collateral_dot_debt() -> DispatchResultWithPostInfo {
 }
 
 #[test]
-fn liquidate_should_declare_one_gas_budget_when_debt_is_not_hollar() {
+fn liquidate_should_declare_one_gas_budget_and_the_poke_allowance_when_debt_is_not_hollar() {
 	ExtBuilder::default().build().execute_with(|| {
 		assert_eq!(
 			declared_weight(HDX, DOT),
-			<() as WeightInfo>::liquidate().saturating_add(gas_budgets(1))
+			<() as WeightInfo>::liquidate()
+				.saturating_add(gas_budgets(1))
+				.saturating_add(poke_allowance())
 		);
 	});
 }
 
 #[test]
-fn liquidate_should_declare_two_gas_budgets_when_debt_is_hollar() {
+fn liquidate_should_declare_two_gas_budgets_and_the_poke_allowance_when_debt_is_hollar() {
 	ExtBuilder::default().build().execute_with(|| {
 		assert_eq!(
 			declared_weight(DOT, 222),
-			<() as WeightInfo>::liquidate().saturating_add(gas_budgets(2))
+			<() as WeightInfo>::liquidate()
+				.saturating_add(gas_budgets(2))
+				.saturating_add(poke_allowance())
 		);
 	});
 }
 
 #[test]
-fn liquidate_should_declare_four_gas_budgets_when_collateral_is_gigahdx() {
+fn liquidate_should_declare_four_gas_budgets_and_no_poke_allowance_when_collateral_is_gigahdx() {
 	ExtBuilder::default().build().execute_with(|| {
 		assert_eq!(
 			declared_weight(67, 222),
@@ -678,7 +688,7 @@ fn liquidate_should_refund_unused_gas_when_liquidation_succeeds() {
 
 		assert_eq!(
 			post_info.actual_weight,
-			Some(declared_weight(HDX, DOT).saturating_sub(Weight::from_parts(700_000, 0)))
+			Some(declared_weight(HDX, DOT).saturating_sub(Weight::from_parts(800_000, 0)))
 		);
 	});
 }
@@ -705,13 +715,13 @@ fn liquidate_should_refund_unused_gas_when_liquidation_fails() {
 		assert_eq!(failure.error, Error::<Test>::NotProfitable.into());
 		assert_eq!(
 			failure.post_info.actual_weight,
-			Some(declared_weight(DOT, HDX).saturating_sub(Weight::from_parts(700_000, 0)))
+			Some(declared_weight(DOT, HDX).saturating_sub(Weight::from_parts(800_000, 0)))
 		);
 	});
 }
 
 #[test]
-fn liquidate_should_refund_every_gas_budget_when_no_evm_call_is_reached() {
+fn liquidate_should_refund_every_gas_budget_when_liquidation_fails_before_its_evm_call() {
 	ExtBuilder::default().build().execute_with(|| {
 		// HOLLAR debt with no flash minter configured: fails before the flash loan.
 		let failure = Liquidation::liquidate(
@@ -777,8 +787,8 @@ fn liquidate_should_charge_recorded_proof_size_when_proof_is_recorded() {
 		assert_eq!(
 			post_info.actual_weight,
 			Some(Weight::from_parts(
-				declared_weight(HDX, DOT).ref_time() - 700_000,
-				40_000
+				declared_weight(HDX, DOT).ref_time() - 800_000,
+				80_000
 			))
 		);
 	});
@@ -796,7 +806,7 @@ fn liquidate_should_charge_declared_proof_size_when_recorded_proof_exceeds_it() 
 
 		assert_eq!(
 			post_info.actual_weight,
-			Some(declared_weight(HDX, DOT).saturating_sub(Weight::from_parts(700_000, 0)))
+			Some(declared_weight(HDX, DOT).saturating_sub(Weight::from_parts(800_000, 0)))
 		);
 	});
 }
@@ -1058,4 +1068,367 @@ fn liquidate_position_should_leave_execution_context_empty_when_sale_fails() {
 
 		assert_eq!(Broadcast::get_context(), vec![]);
 	});
+}
+
+const PROVIDER: EvmAddress = EvmAddress::repeat_byte(0xA1);
+const ORACLE: EvmAddress = EvmAddress::repeat_byte(0xA2);
+const HDX_GATE: EvmAddress = EvmAddress::repeat_byte(0xA3);
+const DOT_GATE: EvmAddress = EvmAddress::repeat_byte(0xA4);
+const HDX_ADAPTER: EvmAddress = EvmAddress::repeat_byte(0xA5);
+const PLAIN_SOURCE: EvmAddress = EvmAddress::repeat_byte(0xA6);
+
+fn price_sources(
+	sources: &[(AssetId, EvmAddress)],
+	gates: &[(EvmAddress, bool)],
+	adapters: &[(EvmAddress, EvmAddress)],
+	healthy_until_poked: bool,
+) {
+	// Every EVM call pays at least the intrinsic gas; a call reporting none ends the pokes.
+	EvmGasUsed::set(21_000);
+	PriceSources::set(PriceSourceModel {
+		provider: Some(PROVIDER),
+		oracle: Some(ORACLE),
+		sources: sources
+			.iter()
+			.map(|(asset, source)| (HydraErc20Mapping::encode_evm_address(*asset), *source))
+			.collect(),
+		gates: gates.to_vec(),
+		adapters: adapters.to_vec(),
+		healthy_until_poked,
+		new_rounds: Vec::new(),
+	});
+}
+
+fn called() -> Vec<EvmAddress> {
+	EvmCallLog::get().into_iter().map(|(contract, _)| contract).collect()
+}
+
+fn poked() -> Vec<EvmAddress> {
+	EvmCallLog::get()
+		.into_iter()
+		.filter(|(_, data)| *data == selector("poke()"))
+		.map(|(contract, _)| contract)
+		.collect()
+}
+
+fn hdx_and_dot_gates(hdx_has_new_round: bool, dot_has_new_round: bool, healthy_until_poked: bool) {
+	price_sources(
+		&[(HDX, HDX_GATE), (DOT, DOT_GATE)],
+		&[(HDX_GATE, hdx_has_new_round), (DOT_GATE, dot_has_new_round)],
+		&[],
+		healthy_until_poked,
+	);
+}
+
+#[test]
+fn liquidate_should_succeed_when_poke_moves_price_under_threshold() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(true, false, true);
+
+		assert_ok!(liquidate_hdx_collateral_dot_debt());
+		assert_eq!(PriceSources::get().new_rounds, vec![HDX_GATE]);
+	});
+}
+
+#[test]
+fn liquidate_should_succeed_when_poke_reverts_and_position_is_already_liquidatable() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(false, false, false);
+
+		assert_ok!(liquidate_hdx_collateral_dot_debt());
+	});
+}
+
+#[test]
+fn liquidate_should_fail_when_poke_reverts_and_position_is_healthy() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(false, false, true);
+
+		let failure = liquidate_hdx_collateral_dot_debt().expect_err("position is healthy");
+
+		assert_eq!(failure.error, sp_runtime::DispatchError::Other("Call failed"));
+	});
+}
+
+#[test]
+fn liquidate_should_poke_collateral_source_then_debt_source() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(true, true, false);
+
+		assert_ok!(liquidate_hdx_collateral_dot_debt());
+
+		assert_eq!(poked(), vec![HDX_GATE, DOT_GATE]);
+	});
+}
+
+#[test]
+fn liquidate_should_resolve_price_oracle_from_borrowing_contract_before_poking() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(true, true, false);
+
+		assert_ok!(liquidate_hdx_collateral_dot_debt());
+
+		let pool = EvmAddress::from_slice(&POOL);
+		assert_eq!(
+			EvmCallLog::get().into_iter().take(3).collect::<Vec<_>>(),
+			vec![
+				(pool, selector("ADDRESSES_PROVIDER()")),
+				(PROVIDER, selector("getPriceOracle()")),
+				(
+					ORACLE,
+					[
+						selector("getSourceOfAsset(address)"),
+						H256::from(HydraErc20Mapping::encode_evm_address(HDX))
+							.as_bytes()
+							.to_vec()
+					]
+					.concat()
+				),
+			]
+		);
+	});
+}
+
+#[test]
+fn liquidate_should_poke_gate_behind_adapter_when_source_is_an_adapter() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		price_sources(
+			&[(HDX, HDX_ADAPTER)],
+			&[(HDX_GATE, true)],
+			&[(HDX_ADAPTER, HDX_GATE)],
+			true,
+		);
+
+		assert_ok!(liquidate_hdx_collateral_dot_debt());
+
+		assert_eq!(poked(), vec![HDX_ADAPTER, HDX_GATE]);
+		assert_eq!(PriceSources::get().new_rounds, vec![HDX_GATE]);
+	});
+}
+
+#[test]
+fn liquidate_should_succeed_when_source_is_neither_gate_nor_adapter() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		price_sources(&[(HDX, PLAIN_SOURCE)], &[], &[], false);
+
+		assert_ok!(liquidate_hdx_collateral_dot_debt());
+
+		assert_eq!(poked(), vec![PLAIN_SOURCE]);
+	});
+}
+
+#[test]
+fn liquidate_should_succeed_when_price_source_lookup_fails() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		price_sources(&[], &[], &[], false);
+
+		assert_ok!(liquidate_hdx_collateral_dot_debt());
+
+		let pool = EvmAddress::from_slice(&POOL);
+		assert_eq!(called(), vec![pool, PROVIDER, ORACLE, ORACLE, pool]);
+	});
+}
+
+#[test]
+fn liquidate_should_poke_once_when_collateral_and_debt_are_the_same_asset() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		price_sources(&[(HDX, HDX_GATE)], &[(HDX_GATE, true)], &[], false);
+
+		assert_ok!(Liquidation::liquidate(
+			RuntimeOrigin::signed(ALICE),
+			HDX,
+			HDX,
+			EvmAccounts::evm_address(&BOB),
+			1_000 * ONE,
+			BoundedVec::new(),
+		));
+
+		assert_eq!(poked(), vec![HDX_GATE]);
+	});
+}
+
+#[test]
+fn liquidate_with_pool_should_poke_price_sources_before_liquidating() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(true, true, false);
+		let pool = EvmAddress::from_slice(&POOL);
+
+		assert_ok!(Liquidation::liquidate_with_pool(
+			RuntimeOrigin::none(),
+			pool,
+			HDX,
+			DOT,
+			EvmAccounts::evm_address(&BOB),
+			1_000 * ONE,
+			Router::get_route(AssetPair {
+				asset_in: HDX,
+				asset_out: DOT,
+			}),
+			None,
+		));
+
+		assert_eq!(called(), vec![pool, PROVIDER, ORACLE, HDX_GATE, ORACLE, DOT_GATE, pool]);
+	});
+}
+
+#[test]
+fn submit_liquidation_should_poke_price_sources_before_liquidating() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(true, true, false);
+		let pool = EvmAddress::from_slice(&POOL);
+
+		assert_ok!(Liquidation::submit_liquidation(
+			RuntimeOrigin::none(),
+			pool,
+			HDX,
+			DOT,
+			EvmAccounts::evm_address(&BOB),
+			1_000 * ONE,
+			Router::get_route(AssetPair {
+				asset_in: HDX,
+				asset_out: DOT,
+			}),
+			1_000,
+			1,
+		));
+
+		assert_eq!(called(), vec![pool, PROVIDER, ORACLE, HDX_GATE, ORACLE, DOT_GATE, pool]);
+	});
+}
+
+#[test]
+fn liquidate_should_not_poke_when_collateral_is_gigahdx() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(true, true, false);
+
+		Liquidation::liquidate(
+			RuntimeOrigin::signed(BOB),
+			67,
+			222,
+			EvmAccounts::evm_address(&BOB),
+			1_000 * ONE,
+			Default::default(),
+		)
+		.expect_err("mock has no gigahdx position");
+
+		assert_eq!(called(), Vec::<EvmAddress>::new());
+	});
+}
+
+#[test]
+fn liquidate_should_refund_unused_poke_gas_when_liquidation_succeeds() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(true, true, false);
+		EvmGasUsed::set(10_000);
+
+		let post_info = liquidate_hdx_collateral_dot_debt().expect("liquidation succeeds");
+
+		// 7 calls: provider, oracle, two source lookups, two pokes, liquidationCall
+		assert_eq!(
+			post_info.actual_weight,
+			Some(declared_weight(HDX, DOT).saturating_sub(Weight::from_parts(1_330_000, 0)))
+		);
+	});
+}
+
+#[test]
+fn liquidate_should_count_poke_gas_when_liquidation_fails() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(false, false, true);
+		EvmGasUsed::set(10_000);
+
+		let failure = liquidate_hdx_collateral_dot_debt().expect_err("position is healthy");
+
+		// 9 calls: provider, oracle, and per asset a lookup, a reverted poke and a reverted
+		// `XToUsdOracle()`, then liquidationCall
+		assert_eq!(
+			failure.post_info.actual_weight,
+			Some(declared_weight(HDX, DOT).saturating_sub(Weight::from_parts(1_310_000, 0)))
+		);
+	});
+}
+
+#[test]
+fn liquidate_should_stop_poking_when_poke_allowance_is_spent() {
+	ExtBuilder::default().build().execute_with(|| {
+		bind_liquidation_accounts();
+		hdx_and_dot_gates(true, true, false);
+		EvmGasUsed::set(400_000);
+
+		assert_ok!(liquidate_hdx_collateral_dot_debt());
+
+		let pool = EvmAddress::from_slice(&POOL);
+		assert_eq!(called(), vec![pool, pool]);
+	});
+}
+
+#[test]
+fn liquidate_call_should_decode_from_bytes_encoded_before_pokes_were_added() {
+	let call = Call::<Test>::decode(
+		&mut &hex_literal::hex!(
+			"0000000000030000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0080c6a47e8d0300000000000000000000"
+		)[..],
+	);
+
+	assert_eq!(
+		call,
+		Ok(Call::<Test>::liquidate {
+			collateral_asset: HDX,
+			debt_asset: DOT,
+			user: EvmAddress::repeat_byte(0x0b),
+			debt_to_cover: 1_000 * ONE,
+			route: BoundedVec::new(),
+		})
+	);
+}
+
+#[test]
+fn liquidate_with_pool_call_should_decode_from_bytes_encoded_before_pokes_were_added() {
+	let call = Call::<Test>::decode(&mut &hex_literal::hex!("02090909090909090909090909090909090909090900000000030000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0080c6a47e8d0300000000000000000000010700000000000000")[..]);
+
+	assert_eq!(
+		call,
+		Ok(Call::<Test>::liquidate_with_pool {
+			pool: EvmAddress::from_slice(&POOL),
+			collateral_asset: HDX,
+			debt_asset: DOT,
+			user: EvmAddress::repeat_byte(0x0b),
+			debt_to_cover: 1_000 * ONE,
+			route: BoundedVec::new(),
+			unsigned_priority: Some(7),
+		})
+	);
+}
+
+#[test]
+fn submit_liquidation_call_should_decode_from_bytes_encoded_before_pokes_were_added() {
+	let call = Call::<Test>::decode(&mut &hex_literal::hex!("03090909090909090909090909090909090909090900000000030000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0080c6a47e8d030000000000000000000007000000000000000500000000000000")[..]);
+
+	assert_eq!(
+		call,
+		Ok(Call::<Test>::submit_liquidation {
+			pool: EvmAddress::from_slice(&POOL),
+			collateral_asset: HDX,
+			debt_asset: DOT,
+			user: EvmAddress::repeat_byte(0x0b),
+			debt_to_cover: 1_000 * ONE,
+			route: BoundedVec::new(),
+			priority: 7,
+			valid_until: 5,
+		})
+	);
 }

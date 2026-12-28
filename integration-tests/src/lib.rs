@@ -23,6 +23,7 @@ mod exchange_asset;
 mod fee_calculation;
 mod fee_processor;
 mod fee_receivers;
+mod gated_oracle_liquidation;
 mod gigahdx;
 mod gigahdx_rewards;
 mod global_withdraw_limit;

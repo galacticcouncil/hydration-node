@@ -40,7 +40,7 @@ fn items() -> &'static HashMap<[u8; 32], String> {
 	})
 }
 
-const DECODED: [&str; 13] = [
+const DECODED: [&str; 14] = [
 	"System.Account",
 	"Tokens.Accounts",
 	"Tokens.TotalIssuance",
@@ -54,6 +54,7 @@ const DECODED: [&str; 13] = [
 	"HSM.Collaterals",
 	"HSM.HollarAmountReceived",
 	"EVM.AccountStorages",
+	"Treasury.Spends",
 ];
 
 /// Whether [`decode`] reads anything from `key`; the node resolves only these keys.
@@ -71,7 +72,7 @@ pub fn decoded(key: &[u8]) -> bool {
 			})
 			.collect()
 	});
-	key.get(..32).is_some_and(|p| prefixes.iter().any(|d| d == p))
+	key.get(..32).is_some_and(|p| prefixes.iter().any(|d| d == p)) || outbound_queue(key)
 }
 
 /// `Pallet.Item` of a storage key, or the key itself for well-known and unregistered keys.
@@ -117,9 +118,41 @@ fn balance_value(raw: &[u8]) -> Option<Balance> {
 	Balance::decode(&mut &raw[..]).ok()
 }
 
+/// Beneficiary and amount of a treasury spend this write pays: its status goes to attempted, which
+/// the pallet sets only after the transfer.
+fn spend_paid(c: &Change) -> Option<Option<(AccountId, Balance)>> {
+	// `SpendStatus` with this runtime's unit asset kind and payment id; its fields are private.
+	type Spend = (Balance, AccountId, u32, u32, u8);
+	const ATTEMPTED: u8 = 1;
+	let read = |raw: &Vec<u8>| Spend::decode(&mut &raw[..]).ok();
+	let (Some(pre), Some(post)) = (&c.pre, &c.post) else {
+		return Some(None);
+	};
+	let (pre, post) = (read(pre)?, read(post)?);
+	Some((pre.4 != ATTEMPTED && post.4 == ATTEMPTED).then_some((post.1, post.0)))
+}
+
+/// Queues a message leaves the chain through. Matched by prefix: `ParachainSystem` publishes no
+/// storage info, so its items have no name here.
+pub fn outbound_queue(key: &[u8]) -> bool {
+	static PREFIXES: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+	let prefixes = PREFIXES.get_or_init(|| {
+		[
+			("XcmpQueue", "OutboundXcmpMessages"),
+			("ParachainSystem", "PendingUpwardMessages"),
+		]
+		.map(|(pallet, item)| [sp_core::twox_128(pallet.as_bytes()), sp_core::twox_128(item.as_bytes())].concat())
+	});
+	prefixes.iter().any(|p| key.starts_with(p))
+}
+
 pub fn decode(changes: &[Change]) -> StateDelta {
 	let mut d = StateDelta::default();
 	for c in changes {
+		if outbound_queue(&c.key) {
+			d.xcm_out = true;
+			continue;
+		}
 		let name = item_name(&c.key);
 		let rest = c.key.get(32..).unwrap_or_default();
 		let decoded = match name.as_str() {
@@ -152,8 +185,16 @@ pub fn decode(changes: &[Change]) -> StateDelta {
 				.get(16..36)
 				.and_then(|addr| addr.try_into().ok())
 				.zip(rest.get(52..84).and_then(|s| s.try_into().ok()))
-				.map(|slot| d.evm_slots.insert(slot))
+				.zip(both(c, [0u8; 32], |raw| raw.try_into().ok()))
+				.map(|(slot, values)| d.evm_slots.insert(slot, values))
 				.map(drop),
+			"Treasury.Spends" => spend_paid(c).map(|paid| {
+				if let Some((who, amount)) = paid {
+					let total = d.spends.entry(who).or_default();
+					*total = total.saturating_add(amount);
+				}
+			}),
+
 			_ => {
 				*d.other.entry(name.clone()).or_default() += 1;
 				Some(())
@@ -238,6 +279,58 @@ mod tests {
 		assert_eq!(decode(&[c]).issuance, BTreeMap::from([(102, (1_000, 1_500))]));
 	}
 
+	const SPEND: Balance = 2_000_000;
+	const PENDING: u8 = 0;
+	const ATTEMPTED: u8 = 1;
+
+	fn spend(status: u8) -> Vec<u8> {
+		(SPEND, WHO, 100u32, 200u32, status).encode()
+	}
+
+	fn spend_write(pre: Option<u8>, post: Option<u8>) -> Change {
+		Change {
+			key: pallet_treasury::Spends::<Runtime>::hashed_key_for(7),
+			pre: pre.map(spend),
+			post: post.map(spend),
+		}
+	}
+
+	#[test]
+	fn decode_should_report_spend_when_treasury_pays_a_pending_spend() {
+		let c = spend_write(Some(PENDING), Some(ATTEMPTED));
+
+		assert_eq!(decode(&[c]).spends, BTreeMap::from([(WHO, SPEND)]));
+	}
+
+	// Guard: holds before and after paid spends are read.
+	#[test]
+	fn decode_should_report_no_spend_when_spend_is_only_approved() {
+		let c = spend_write(None, Some(PENDING));
+
+		assert_eq!(decode(&[c]).spends, BTreeMap::new());
+	}
+
+	// Guard: holds before and after paid spends are read.
+	#[test]
+	fn decode_should_report_no_spend_when_paid_spend_is_removed() {
+		let c = spend_write(Some(ATTEMPTED), None);
+
+		assert_eq!(decode(&[c]).spends, BTreeMap::new());
+	}
+
+	// Guard: the bytes these tests write are the treasury pallet's own record.
+	#[test]
+	fn treasury_should_read_back_the_same_bytes_when_storage_holds_a_test_spend() {
+		let bytes = spend(ATTEMPTED);
+
+		let read = sp_io::TestExternalities::default().execute_with(|| {
+			sp_io::storage::set(&pallet_treasury::Spends::<Runtime>::hashed_key_for(7), &bytes);
+			pallet_treasury::Spends::<Runtime>::get(7).map(|s| s.encode())
+		});
+
+		assert_eq!(read, Some(bytes));
+	}
+
 	#[test]
 	fn decode_should_mark_stable_pool_when_pool_info_changes() {
 		let c = Change {
@@ -267,10 +360,28 @@ mod tests {
 		let c = Change {
 			key: pallet_evm::AccountStorages::<Runtime>::hashed_key_for(contract, slot),
 			pre: None,
+			post: Some(vec![7; 32]),
+		};
+
+		assert_eq!(
+			decode(&[c]).evm_slots,
+			BTreeMap::from([((contract.0, slot.0), ([0; 32], [7; 32]))])
+		);
+	}
+
+	#[test]
+	fn decode_should_flag_xcm_out_when_outbound_message_is_queued() {
+		let c = Change {
+			key: [
+				sp_core::twox_128(b"XcmpQueue"),
+				sp_core::twox_128(b"OutboundXcmpMessages"),
+			]
+			.concat(),
+			pre: None,
 			post: Some(vec![1]),
 		};
 
-		assert_eq!(decode(&[c]).evm_slots, BTreeSet::from([(contract.0, slot.0)]));
+		assert!(decode(&[c]).xcm_out);
 	}
 
 	#[test]
@@ -294,6 +405,25 @@ mod tests {
 	#[test]
 	fn decoded_should_accept_token_account_when_key_is_decoded_item() {
 		assert!(decoded(&tokens_key(WHO, 5)));
+	}
+
+	#[test]
+	fn decoded_should_accept_upward_message_queue_when_it_has_no_storage_info() {
+		let key = [
+			sp_core::twox_128(b"ParachainSystem"),
+			sp_core::twox_128(b"PendingUpwardMessages"),
+		]
+		.concat();
+
+		assert!(decoded(&key));
+		assert!(
+			decode(&[Change {
+				key,
+				pre: None,
+				post: None
+			}])
+			.xcm_out
+		);
 	}
 
 	#[test]

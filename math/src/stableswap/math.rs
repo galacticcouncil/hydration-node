@@ -562,6 +562,7 @@ pub(crate) fn calculate_d_internal<const D: u8>(
 
 	let (ann_hp, precision_hp) = to_u256!(ann, PRECISION as u128);
 
+	let mut converged = false;
 	for _ in 0..D {
 		let d_p = xp_hp
 			.iter()
@@ -587,11 +588,17 @@ pub(crate) fn calculate_d_internal<const D: u8>(
 
 		if has_converged(d_prev, d, precision_hp) {
 			// If runtime-benchmarks - don't return and force max iterations
-			#[cfg(not(feature = "runtime-benchmarks"))]
-			return Balance::try_from(d).ok();
+			if !cfg!(feature = "runtime-benchmarks") {
+				return Balance::try_from(d).ok();
+			}
+			converged = true;
 		}
 	}
 
+	// an unconverged d sits above the invariant and would over-mint shares
+	if !converged {
+		return None;
+	}
 	Balance::try_from(d).ok()
 }
 
@@ -635,6 +642,7 @@ fn calculate_y_internal<const D: u8>(
 	let b = s_hp.checked_add(d_hp.checked_div(ann_hp)?)?;
 	let mut y = d_hp;
 
+	let mut converged = false;
 	for _i in 0..D {
 		let y_prev = y;
 		y = y
@@ -649,7 +657,11 @@ fn calculate_y_internal<const D: u8>(
 				let r = Balance::try_from(y).ok()?;
 				return multiply_by_rational_with_rounding(r, peg_omit.1, peg_omit.0, PTRounding::Down);
 			}
+			converged = true;
 		}
+	}
+	if !converged {
+		return None;
 	}
 	let r = Balance::try_from(y).ok()?;
 	multiply_by_rational_with_rounding(r, peg_omit.1, peg_omit.0, PTRounding::Down)

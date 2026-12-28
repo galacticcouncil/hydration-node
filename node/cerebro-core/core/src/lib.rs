@@ -9,6 +9,7 @@
 pub mod accounts;
 pub mod confirm;
 pub mod detect;
+pub mod lending;
 pub mod model;
 pub mod pool_leak;
 pub mod prices;
@@ -24,6 +25,8 @@ pub type AccountId = [u8; 32];
 pub type EvmAddress = [u8; 20];
 /// Block hash — opaque identity handed back to the reader traits.
 pub type BlockHash = [u8; 32];
+/// An EVM storage slot or the value in it.
+pub type EvmWord = [u8; 32];
 
 /// The native asset (HDX). Fees are paid in it; several rules treat it specially.
 pub const NATIVE_ASSET: AssetId = 0;

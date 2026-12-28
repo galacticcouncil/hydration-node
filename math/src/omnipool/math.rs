@@ -351,6 +351,11 @@ pub fn calculate_buy_state_changes(
 
 	let d_net_forward = d_gross_forward.checked_sub(slip_buy_amount)?;
 
+	// The hub credited to the out subpool must cover the output, whatever the inverses returned.
+	if d_net_forward < d_net {
+		return None;
+	}
+
 	let total_protocol_fee = protocol_fee_amount
 		.checked_add(slip_sell_amount)?
 		.checked_add(slip_buy_amount)?;
