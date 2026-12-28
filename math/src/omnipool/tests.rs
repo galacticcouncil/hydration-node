@@ -4923,12 +4923,7 @@ mod slip_fee_level {
 			Some(&slip),
 		);
 
-		assert!(changes.map_or(true, |c| is_funded(
-			&out_state,
-			amount,
-			asset_fee,
-			*c.asset_out.delta_hub_reserve
-		)));
+		assert!(changes.is_none_or(|c| is_funded(&out_state, amount, asset_fee, *c.asset_out.delta_hub_reserve)));
 	}
 
 	// At an in-side cap of 100 % the capped fee can take the whole trade.
@@ -4965,11 +4960,6 @@ mod slip_fee_level {
 			Some(&slip),
 		);
 
-		assert!(changes.map_or(true, |c| is_funded(
-			&out_state,
-			1,
-			Permill::zero(),
-			*c.asset_out.delta_hub_reserve
-		)));
+		assert!(changes.is_none_or(|c| is_funded(&out_state, 1, Permill::zero(), *c.asset_out.delta_hub_reserve)));
 	}
 }
