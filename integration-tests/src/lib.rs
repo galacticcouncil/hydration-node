@@ -22,6 +22,7 @@ mod evm_permit;
 mod exchange_asset;
 mod fee_calculation;
 mod fee_processor;
+mod gated_oracle_liquidation;
 mod gigahdx;
 mod gigahdx_rewards;
 mod global_withdraw_limit;
