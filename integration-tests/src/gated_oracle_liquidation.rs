@@ -390,10 +390,10 @@ fn runtime_api_caller() -> EvmAddress {
 }
 
 fn shipped_gates() -> Vec<EvmAddress> {
-	pepl_worker::gate_oracles_from_priority_json(include_str!("../../node/src/tx_priority.json"))
+	pepl_worker::contracts::GATE_ORACLES.to_vec()
 }
 
-/// The DIA keys of the first 12 gates in the shipped priority list, in its order.
+/// The DIA keys of the first 12 shipped gates, in their order.
 const DIA_KEYS: [&str; 12] = [
 	"USDC/USD", "USDT/USD", "WBTC/USD", "DOT/USD", "tBTC/USD", "ETH/USD", "PAXG/USD", "SOL/USD", "EUR/USD", "HYPE/USD",
 	"ZEC/USD", "NEAR/USD",

@@ -89,8 +89,8 @@ pub type Balance = u128;
 pub type AssetId = u32;
 pub type Priority = u64;
 
-//NOTE: /node/src/tx_priority.json lifts DIA updates to `u64::MAX` and gate pokes to `u64::MAX - 1`.
-//Liquidations must run after both, so keep this below them.
+//NOTE: /node/src/tx_priority.json lifts DIA's own oracle updates to `u64::MAX`.
+//Liquidations must run after them, so keep this below.
 pub const MAX_UNSIGNED_LIQUIDATION_PRIORITY: Priority = u64::MAX - 2;
 // Blocks an unsigned liquidation may name as its last valid one, counted from the next block. Keeps
 // the expiry a property of the chain instead of trusting the node to pick a near block. Well above

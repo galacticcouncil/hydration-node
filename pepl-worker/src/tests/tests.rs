@@ -1117,40 +1117,12 @@ mod gated_oracle {
 		assert_eq!(price_of(&mm, "USDC.wh"), U256::from(99_950_000u64));
 	}
 
-	#[test]
-	fn gate_oracles_from_priority_json_should_return_only_entries_with_placeholder_signer() {
-		let json = r#"[
-			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0xdee629af973ebf5bf261ace12ffd1900ac715f5e", "signer": "0x33a5e905fB83FcFB62B0Dd1595DfBc06792E054e"}}, "priority": 18446744073709551614},
-			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x27f1b2c4E97f0795CAc1F3b5a963432D0d7585a5", "signer": "0x0000000000000000000000000000000000000000"}}, "priority": 18446744073709551614},
-			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x48ae7803cd09c48434e3fc5629f15fb76f0b5ce5", "signer": "0xff0c624016c873d359dde711b42a2f475a5a07d3"}}, "priority": 18446744073709551614},
-			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x0Ab549550478217a0278Fc537910938Fd5dDBAEb", "signer": "0x0000000000000000000000000000000000000000"}}, "priority": 18446744073709551614}
-		]"#;
-
-		assert_eq!(gate_oracles_from_priority_json(json), vec![DOT_GATE, USDC_GATE]);
-	}
-
-	#[test]
-	fn priority_signer_should_be_placeholder_when_calldata_is_exactly_poke() {
-		let tx = legacy_call(DOT_GATE, poke_calldata(), MIN_POKE_GAS_LIMIT, 1);
-
-		assert_eq!(
-			priority_signer(&tx, H160::repeat_byte(0x42)),
-			contracts::GATE_POKE_SIGNER
-		);
-	}
-
-	#[test]
-	fn priority_signer_should_be_real_signer_when_poke_gas_limit_is_below_minimum() {
-		let tx = legacy_call(DOT_GATE, poke_calldata(), MIN_POKE_GAS_LIMIT - 1, 1);
-
-		assert_eq!(priority_signer(&tx, H160::repeat_byte(0x42)), H160::repeat_byte(0x42));
-	}
-
 	const DIA: EvmAddress = H160(hex!("944b7c9a5dea567b1c76133a8ba2f474ae5477ed"));
 	const USDT: EvmAddress = H160(hex!("000000000000000000000000000000010000000a"));
 	const POOL: EvmAddress = H160(hex!("1b02e051683b5cfac5929c25e84adb26ecf87b38"));
 	const BORROWER: EvmAddress = H160([0xB0; 20]);
 	const DIA_SENDER: EvmAddress = H160(hex!("723963d2abac25a2fde18c5c9207e9c74c810b5a"));
+	const DIA_SECOND_SENDER: EvmAddress = H160(hex!("fd95e9c2be71c9c9c7a481554a5c5c1dbc5f5d08"));
 
 	// `handleIntentUpdate` calldata of the WBTC/USD update in mainnet block 18,198,859.
 	const WBTC_UPDATE: [u8; 772] = hex!("7ea2f04c0000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000016000000000000000000000000000000000000000000000000000000000000001a0000000000000000000000000000000000000000000000000000000000000041a00000000000000000000000000000000000000000000000018f142d8e52752c9000000000000000000000000000000000000000000000000000000006b226a2300000000000000000000000000000000000000000000000000000000000001e00000000000000000000000000000000000000000000009484a75a4a65e000000000000000000000000000000000000000000000000000000000000006b225c1300000000000000000000000000000000000000000000000000000000000002200000000000000000000000000000000000000000000000000000000000000260000000000000000000000000ffe167086bd18d73c6e4ad99e1bf7011b90bef85000000000000000000000000000000000000000000000000000000000000000c4f7261636c6555706461746500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003312e3000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008574254432f555344000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a444941204f7261636c6500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004160df3670a170810464326ad91b7ea1969e95283ebccfa5bbcc2e26908b4263636004801bd9809a8f21897de855e9161367e7c8f44d82d13572571370c7081d601c00000000000000000000000000000000000000000000000000000000000000");
@@ -1534,11 +1506,10 @@ mod gated_oracle {
 			.collect()
 	}
 
-	fn dot_at(price: u64, behind_gate_only: bool) -> GatePrice {
+	fn dot_at(price: u64) -> GatePrice {
 		GatePrice {
 			gate: DOT_GATE,
 			price: U256::from(price),
-			behind_gate_only,
 		}
 	}
 
@@ -1588,7 +1559,7 @@ mod gated_oracle {
 
 		assert_eq!(
 			prices.on_dia_update(DOT_GATE, U256::from(416_790_000u64), 100, GATE_POKE_SPEC_VERSION),
-			Some(dot_at(416_790_000, true))
+			Some(dot_at(416_790_000))
 		);
 	}
 
@@ -1612,7 +1583,7 @@ mod gated_oracle {
 		);
 		assert_eq!(
 			prices.on_dia_update(DOT_GATE, U256::from(416_790_000u64), 101, GATE_POKE_SPEC_VERSION),
-			Some(dot_at(416_790_000, true))
+			Some(dot_at(416_790_000))
 		);
 	}
 
@@ -1628,7 +1599,10 @@ mod gated_oracle {
 			fp_evm::ExitReason::Error(fp_evm::ExitError::OutOfGas),
 		));
 
-		assert_eq!(prices.on_poke(DOT_GATE, Err(out_of_gas), copy_gas_limit(), 101), None);
+		assert_eq!(
+			prices.on_poke(DOT_GATE, Err(out_of_gas), copy_gas_limit(), 101, GATE_POKE_SPEC_VERSION),
+			None
+		);
 	}
 
 	#[test]
@@ -1637,7 +1611,29 @@ mod gated_oracle {
 		prices.on_dia_update(DOT_GATE, U256::from(416_790_000u64), 100, GATE_POKE_SPEC_VERSION - 1);
 
 		assert_eq!(
-			prices.on_poke(DOT_GATE, Ok(None), U256::from(MIN_COPY_POKE_GAS_LIMIT - 1), 101),
+			prices.on_poke(
+				DOT_GATE,
+				Ok(None),
+				U256::from(MIN_COPY_POKE_GAS_LIMIT - 1),
+				101,
+				GATE_POKE_SPEC_VERSION
+			),
+			None
+		);
+	}
+
+	#[test]
+	fn on_poke_should_return_none_when_runtime_does_not_poke_gates() {
+		let prices = PendingDiaPrices::default();
+
+		assert_eq!(
+			prices.on_poke(
+				DOT_GATE,
+				Ok(Some(U256::from(416_790_000u64))),
+				copy_gas_limit(),
+				100,
+				GATE_POKE_SPEC_VERSION - 1
+			),
 			None
 		);
 	}
@@ -1647,8 +1643,14 @@ mod gated_oracle {
 		let prices = PendingDiaPrices::default();
 
 		assert_eq!(
-			prices.on_poke(DOT_GATE, Ok(Some(U256::from(416_790_000u64))), copy_gas_limit(), 100),
-			Some(dot_at(416_790_000, false))
+			prices.on_poke(
+				DOT_GATE,
+				Ok(Some(U256::from(416_790_000u64))),
+				copy_gas_limit(),
+				100,
+				GATE_POKE_SPEC_VERSION
+			),
+			Some(dot_at(416_790_000))
 		);
 	}
 
@@ -1658,8 +1660,8 @@ mod gated_oracle {
 		prices.on_dia_update(DOT_GATE, U256::from(416_790_000u64), 100, GATE_POKE_SPEC_VERSION - 1);
 
 		assert_eq!(
-			prices.on_poke(DOT_GATE, Ok(None), copy_gas_limit(), 101),
-			Some(dot_at(416_790_000, false))
+			prices.on_poke(DOT_GATE, Ok(None), copy_gas_limit(), 101, GATE_POKE_SPEC_VERSION),
+			Some(dot_at(416_790_000))
 		);
 	}
 
@@ -1667,7 +1669,10 @@ mod gated_oracle {
 	fn on_poke_should_return_none_when_poke_has_nothing_new_and_no_dia_price_is_remembered() {
 		let prices = PendingDiaPrices::default();
 
-		assert_eq!(prices.on_poke(DOT_GATE, Ok(None), copy_gas_limit(), 100), None);
+		assert_eq!(
+			prices.on_poke(DOT_GATE, Ok(None), copy_gas_limit(), 100, GATE_POKE_SPEC_VERSION),
+			None
+		);
 	}
 
 	#[test]
@@ -1675,7 +1680,10 @@ mod gated_oracle {
 		let mut prices = PendingDiaPrices::default();
 		prices.on_dia_update(DOT_GATE, U256::from(416_790_000u64), 100, GATE_POKE_SPEC_VERSION - 1);
 
-		assert_eq!(prices.on_poke(DOT_GATE, Ok(None), copy_gas_limit(), 102), None);
+		assert_eq!(
+			prices.on_poke(DOT_GATE, Ok(None), copy_gas_limit(), 102, GATE_POKE_SPEC_VERSION),
+			None
+		);
 	}
 
 	#[test]
@@ -1685,8 +1693,8 @@ mod gated_oracle {
 		prices.on_dia_update(DOT_GATE, U256::from(415_000_000u64), 101, GATE_POKE_SPEC_VERSION - 1);
 
 		assert_eq!(
-			prices.on_poke(DOT_GATE, Ok(None), copy_gas_limit(), 102),
-			Some(dot_at(415_000_000, false))
+			prices.on_poke(DOT_GATE, Ok(None), copy_gas_limit(), 102, GATE_POKE_SPEC_VERSION),
+			Some(dot_at(415_000_000))
 		);
 	}
 
@@ -1716,7 +1724,7 @@ mod gated_oracle {
 		let candidates = fast_path_candidates(
 			&LiquidationTaskConfig::default(),
 			&[dot_and_eth_borrower_market()],
-			&dot_at(416_790_000, true),
+			&dot_at(416_790_000),
 			&HashMap::new(),
 			100,
 			Some(102),
@@ -1735,7 +1743,7 @@ mod gated_oracle {
 		let candidates = fast_path_candidates(
 			&LiquidationTaskConfig::default(),
 			&[dot_borrower_market()],
-			&dot_at(416_790_000, true),
+			&dot_at(416_790_000),
 			&cooldown,
 			100,
 			Some(102),
@@ -1747,7 +1755,13 @@ mod gated_oracle {
 	#[test]
 	fn fast_path_candidates_should_return_decision_when_poke_from_someone_else_moves_price() {
 		let gate_price = PendingDiaPrices::default()
-			.on_poke(DOT_GATE, Ok(Some(U256::from(416_790_000u64))), copy_gas_limit(), 100)
+			.on_poke(
+				DOT_GATE,
+				Ok(Some(U256::from(416_790_000u64))),
+				copy_gas_limit(),
+				100,
+				GATE_POKE_SPEC_VERSION,
+			)
 			.expect("poke stores a price");
 
 		let candidates = fast_path_candidates(
@@ -1762,6 +1776,33 @@ mod gated_oracle {
 		assert_eq!(
 			decided(candidates),
 			vec![(POOL, InstanceKind::Generic, BORROWER, 0, 1, 990, Some(102))]
+		);
+	}
+
+	#[test]
+	fn fast_path_candidates_should_keep_only_options_behind_the_gate_when_poke_moves_price() {
+		let gate_price = PendingDiaPrices::default()
+			.on_poke(
+				DOT_GATE,
+				Ok(Some(U256::from(416_790_000u64))),
+				copy_gas_limit(),
+				100,
+				GATE_POKE_SPEC_VERSION,
+			)
+			.expect("poke stores a price");
+
+		let candidates = fast_path_candidates(
+			&LiquidationTaskConfig::default(),
+			&[dot_and_eth_borrower_market()],
+			&gate_price,
+			&HashMap::new(),
+			100,
+			Some(102),
+		);
+
+		assert_eq!(
+			decided(candidates),
+			vec![(POOL, InstanceKind::Generic, BORROWER, 0, 1, 1_090, Some(102))]
 		);
 	}
 
@@ -1788,68 +1829,44 @@ mod gated_oracle {
 	}
 
 	#[test]
-	fn priority_signer_should_be_dia_placeholder_when_tx_is_a_dia_update_from_any_signer() {
-		let tx = legacy_call(DIA, dot_update(), 1_000_000, 1);
+	fn dia_updates_from_priority_json_should_return_contract_and_sender_of_each_evm_entry() {
+		let json = r#"[
+			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x944b7c9a5dea567b1c76133a8ba2f474ae5477ed", "signer": "0x723963d2abac25a2fde18c5c9207e9c74c810b5a"}}, "priority": 18446744073709551615},
+			{"module": "System", "extrinsic": "remark", "priority": 1},
+			{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x944b7c9a5dea567b1c76133a8ba2f474ae5477ed", "signer": "0xfd95e9c2be71c9c9c7a481554a5c5c1dbc5f5d08"}}, "priority": 18446744073709551615}
+		]"#;
 
-		assert_eq!(priority_signer(&tx, DIA_SENDER), contracts::DIA_UPDATE_SIGNER);
 		assert_eq!(
-			priority_signer(&tx, H160::repeat_byte(0x42)),
-			contracts::DIA_UPDATE_SIGNER
+			dia_updates_from_priority_json(json),
+			vec![(DIA, DIA_SENDER), (DIA, DIA_SECOND_SENDER)]
 		);
 	}
 
 	#[test]
-	fn priority_signer_should_be_real_signer_when_dia_contract_is_called_with_another_selector() {
-		let input = Into::<u32>::into(Function::GetValue).to_be_bytes().to_vec();
-		let tx = legacy_call(DIA, input, 1_000_000, 1);
-
-		assert_eq!(priority_signer(&tx, DIA_SENDER), DIA_SENDER);
-	}
-
-	const PRIORITY_JSON: &str = r#"[
-		{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x944b7c9a5dea567b1c76133a8ba2f474ae5477ed", "signer": "0x0000000000000000000000000000000000000001"}}, "priority": 18446744073709551615},
-		{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x27f1b2c4E97f0795CAc1F3b5a963432D0d7585a5", "signer": "0x0000000000000000000000000000000000000000"}}, "priority": 18446744073709551614},
-		{"module": "Ethereum", "extrinsic": "transact", "transaction_data": {"Evm": {"call_address": "0x0Ab549550478217a0278Fc537910938Fd5dDBAEb", "signer": "0x0000000000000000000000000000000000000000"}}, "priority": 18446744073709551614}
-	]"#;
-
-	#[test]
-	fn gate_oracles_from_priority_json_should_leave_out_dia_contract_when_json_lists_it() {
-		assert_eq!(
-			gate_oracles_from_priority_json(PRIORITY_JSON),
-			vec![DOT_GATE, USDC_GATE]
-		);
+	fn dia_updates_from_priority_json_should_return_nothing_when_json_is_invalid() {
+		assert_eq!(dia_updates_from_priority_json("not json"), Vec::new());
 	}
 
 	#[test]
-	fn dia_contracts_from_priority_json_should_return_only_entries_with_dia_placeholder_signer() {
-		assert_eq!(dia_contracts_from_priority_json(PRIORITY_JSON), vec![DIA]);
-	}
-
-	#[test]
-	fn shipped_priority_json_should_lift_dia_contract_to_max_and_every_gate_one_below() {
+	fn shipped_priority_json_should_lift_only_dia_contract_calls_from_dia_wallets() {
 		let entries: Vec<serde_json::Value> =
 			serde_json::from_str(include_str!("../../../node/src/tx_priority.json")).expect("valid json");
-		let lifted = |signer: EvmAddress| -> Vec<(EvmAddress, u64)> {
-			entries
-				.iter()
-				.filter_map(|entry| {
-					let evm = &entry["transaction_data"]["Evm"];
-					let entry_signer: EvmAddress = serde_json::from_value(evm["signer"].clone()).ok()?;
-					let address: EvmAddress = serde_json::from_value(evm["call_address"].clone()).ok()?;
-					(entry_signer == signer).then(|| (address, entry["priority"].as_u64().expect("priority is u64")))
-				})
-				.collect()
-		};
+		let lifted: Vec<(EvmAddress, EvmAddress, u64)> = entries
+			.iter()
+			.map(|entry| {
+				let evm = &entry["transaction_data"]["Evm"];
+				(
+					serde_json::from_value(evm["call_address"].clone()).expect("call address"),
+					serde_json::from_value(evm["signer"].clone()).expect("signer"),
+					entry["priority"].as_u64().expect("priority is u64"),
+				)
+			})
+			.collect();
 
-		assert_eq!(lifted(contracts::DIA_UPDATE_SIGNER), vec![(DIA, u64::MAX)]);
 		assert_eq!(
-			lifted(contracts::GATE_POKE_SIGNER)
-				.into_iter()
-				.map(|(_, priority)| priority)
-				.collect::<Vec<_>>(),
-			vec![u64::MAX - 1; 19]
+			lifted,
+			vec![(DIA, DIA_SENDER, u64::MAX), (DIA, DIA_SECOND_SENDER, u64::MAX)]
 		);
-		assert_eq!(entries.len(), 20);
 	}
 }
 

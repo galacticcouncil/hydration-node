@@ -109,7 +109,7 @@ impl TransactionDetailProvider for TxDetailProvider {
 						extrinsic: call_metadata.function_name,
 						transaction_data: Some(TransactionTypeDetail::Evm(EvmTransactionDetail {
 							call_address: maybe_call_address,
-							signer: pepl_worker::priority_signer(transaction, signer),
+							signer,
 						})),
 					})
 				} else {
@@ -417,9 +417,13 @@ async fn start_node_impl(
 			let cache_path = liquidation_worker_config.resolve_borrower_cache_path(&base_path_for_pepl);
 			let mut worker_cfg: pepl_worker::LiquidationTaskConfig = liquidation_worker_config.into();
 			worker_cfg.borrower_cache_path = cache_path;
-			worker_cfg.gate_oracles = pepl_worker::gate_oracles_from_priority_json(TX_PRIORITY_JSON);
+			let (dia_contracts, dia_senders): (Vec<_>, Vec<_>) =
+				pepl_worker::dia_updates_from_priority_json(TX_PRIORITY_JSON)
+					.into_iter()
+					.unzip();
+			worker_cfg.oracle_update_senders = dia_senders;
 			if worker_cfg.oracle_update_call.is_empty() {
-				worker_cfg.oracle_update_call = pepl_worker::dia_contracts_from_priority_json(TX_PRIORITY_JSON);
+				worker_cfg.oracle_update_call = dia_contracts;
 			}
 
 			let task = LiquidationTask::new(RuntimeClient::new(client.clone()), transaction_pool.clone(), worker_cfg);
