@@ -694,6 +694,9 @@ fn lp_pools(flows: &ExtrinsicFlows, signer: &AccountId, protocol: &ProtocolAccou
 	pools
 }
 
+/// `PalletId(*b"pltbonds")`'s account.
+const BONDS_ACCOUNT: AccountId = *b"modlpltbonds\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
 /// Whether `who` holds protocol funds outside the pools, which the leak rule covers.
 fn pays_out(who: &AccountId, protocol: &ProtocolAccounts) -> bool {
 	ProtocolAccounts::is_pallet_account(who) && who != protocol.omnipool_account()
@@ -705,10 +708,23 @@ fn outflow(c: &Candidate, protocol: &ProtocolAccounts, prices: &ExecPrices) -> O
 	let delta = c.delta.as_ref()?;
 	// A leg nobody prices counts zero on either side, so adding one can't hide a payout.
 	let value = |asset: AssetId, amount: i128| prices.value(asset, amount).unwrap_or(Usd6::ZERO);
+	// A redeemed bond is burned, and with it what the bonds account owed: that much of the
+	// underlying leaving the account is no payout. Anything above it still is.
+	let mut redeemed: BTreeMap<AssetId, u128> = BTreeMap::new();
+	for (bond, (pre, post)) in &delta.issuance {
+		if let Some(underlying) = protocol.bonds.get(bond) {
+			let owed = redeemed.entry(*underlying).or_default();
+			*owed = owed.saturating_add(pre.saturating_sub(*post));
+		}
+	}
 	let mut pallets: BTreeMap<AssetId, i128> = BTreeMap::new();
 	for (&(who, asset), &(pre, post)) in &delta.balances {
 		if pays_out(&who, protocol) {
-			*pallets.entry(asset).or_default() += post as i128 - pre as i128;
+			let retired = match redeemed.get(&asset) {
+				Some(owed) if who == BONDS_ACCOUNT => (*owed).min(pre.saturating_sub(post)),
+				_ => 0,
+			};
+			*pallets.entry(asset).or_default() += post as i128 - pre as i128 + retired as i128;
 		}
 	}
 	let paid: Usd6 = pallets
@@ -951,6 +967,7 @@ mod tests {
 	const PAYMASTER: AccountId = [8; 32];
 	const USDT: AssetId = 10;
 	const DOT: AssetId = 5;
+	const BOND: AssetId = 1_000_100;
 	const PAY: u128 = 100_000_000; // $100
 	const GET: u128 = 10_000_000_000; // 1 DOT at 10 decimals, so DOT executes at $100
 	const START_USDT: u128 = 1_000_000_000_000;
@@ -965,6 +982,7 @@ mod tests {
 			stable_pools: vec![],
 			xyk_accounts: Default::default(),
 			omnipool_account: omni(),
+			bonds: [(BOND, USDT)].into(),
 		}
 	}
 
@@ -1741,6 +1759,72 @@ mod tests {
 				gain: Usd6(5_000_000_000),
 				stake: Usd6::ZERO,
 				to: None,
+			})
+		);
+	}
+
+	const REDEEMED: u128 = 20_000_000_000; // $20,000 of USDT
+
+	fn bonds_pallet() -> AccountId {
+		let mut a = [0u8; 32];
+		a[..12].copy_from_slice(b"modlpltbonds");
+		a
+	}
+
+	/// `REDEEMED` bonds on USDT burned by the signer, who is paid `paid` USDT by `payer`.
+	fn redemption(payer: AccountId, paid: u128) -> Candidate {
+		let burn = (
+			Phase::ApplyExtrinsic(3),
+			ChainEvent::Transfer(TransferLeg {
+				asset: BOND,
+				from: Some(SIGNER),
+				to: None,
+				amount: REDEEMED,
+			}),
+			None,
+		);
+		let mut c = paid_candidate(
+			vec![burn, transfer(USDT, payer, SIGNER, paid), fee_paid()],
+			moved(USDT, payer, SIGNER, paid)
+				.into_iter()
+				.chain([((SIGNER, BOND), (REDEEMED, 0))]),
+		);
+		c.delta.as_mut().expect("has state").issuance = [(BOND, (5 * REDEEMED, 4 * REDEEMED))].into();
+		c
+	}
+
+	#[test]
+	fn judge_should_report_no_outflow_when_matured_bonds_are_redeemed_for_their_underlying() {
+		let j = judge_paid(&redemption(bonds_pallet(), REDEEMED), &Prices::empty());
+
+		assert_eq!(j.outflow, None);
+	}
+
+	#[test]
+	fn judge_should_report_the_excess_as_outflow_when_bonds_account_pays_more_than_was_redeemed() {
+		let j = judge_paid(&redemption(bonds_pallet(), REDEEMED + LOOT), &Prices::empty());
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(5_000_000_000),
+				stake: Usd6::ZERO,
+				to: Some(SIGNER),
+			})
+		);
+	}
+
+	// Guard: holds before and after redemptions are credited.
+	#[test]
+	fn judge_should_report_outflow_when_another_pallet_account_pays_while_bonds_are_burned() {
+		let j = judge_paid(&redemption(treasury(), REDEEMED), &Prices::empty());
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(20_000_000_000),
+				stake: Usd6::ZERO,
+				to: Some(SIGNER),
 			})
 		);
 	}

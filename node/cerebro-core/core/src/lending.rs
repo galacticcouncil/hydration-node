@@ -82,6 +82,8 @@ pub struct Limits {
 	pub gain_alarm_ratio: f64,
 	/// An outside price this far from the oracle's, in the borrower's favour, contradicts it.
 	pub outside_margin: f64,
+	/// Dollars a transfer from a watched account must reach to put its recipient under watch.
+	pub taint_usd: f64,
 }
 
 impl Default for Limits {
@@ -102,6 +104,7 @@ impl Default for Limits {
 			gain_suspect_ratio: 0.2,
 			gain_alarm_ratio: 1.0,
 			outside_margin: 1.3,
+			taint_usd: 1_000.0,
 		}
 	}
 }
@@ -597,6 +600,9 @@ impl History {
 	}
 }
 
+/// `(reserve, user, amount)` of one borrow.
+pub type Borrow = (EvmAddress, EvmAddress, u128);
+
 /// Borrows per reserve over a rolling window, in token units.
 #[derive(Clone, Debug, Default)]
 pub struct Flows {
@@ -623,11 +629,26 @@ impl Flows {
 
 	/// What a borrow of `amount` by `user` adds up to, given the reserve's free liquidity right
 	/// before it. The window share is taken against what was free before the window's borrows.
-	pub fn assess(&self, reserve: &EvmAddress, user: &EvmAddress, amount: u128, available: u128, since: u32) -> Flow {
-		let recent = || self.borrows.iter().filter(|(b, ..)| *b >= since);
-		let earlier: u128 = recent().filter(|(_, r, ..)| r == reserve).map(|(.., a)| *a).sum();
-		let mut reserves: BTreeSet<&EvmAddress> =
-			recent().filter(|(_, _, u, _)| u == user).map(|(_, r, ..)| r).collect();
+	/// `pending` are borrows the window doesn't hold yet.
+	pub fn assess(
+		&self,
+		pending: &[Borrow],
+		reserve: &EvmAddress,
+		user: &EvmAddress,
+		amount: u128,
+		available: u128,
+		since: u32,
+	) -> Flow {
+		let recent = || {
+			let window = self.borrows.iter().filter(|(b, ..)| *b >= since);
+			window
+				.map(|(_, r, u, a)| (r, u, a))
+				.chain(pending.iter().map(|(r, u, a)| (r, u, a)))
+		};
+		let earlier = recent()
+			.filter(|(r, ..)| *r == reserve)
+			.fold(0u128, |sum, (.., a)| sum.saturating_add(*a));
+		let mut reserves: BTreeSet<&EvmAddress> = recent().filter(|(_, u, _)| *u == user).map(|(r, ..)| r).collect();
 		reserves.insert(reserve);
 		let share = |part: u128, whole: u128| if whole == 0 { 0.0 } else { part as f64 / whole as f64 };
 		Flow {
@@ -1071,7 +1092,7 @@ mod tests {
 		flows.push(100, USDT, OTHER, 400, 50);
 		flows.push(101, USDT, OTHER, 300, 50);
 
-		let f = flows.assess(&USDT, &USER, 200, 300, 90);
+		let f = flows.assess(&[], &USDT, &USER, 200, 300, 90);
 
 		assert_eq!(
 			f,
@@ -1091,15 +1112,33 @@ mod tests {
 			flows.push(100 + i as u32, reserve, USER, 1, 50);
 		}
 
-		let f = flows.assess(&USDT, &USER, 1, 1_000_000, 90);
+		let f = flows.assess(&[], &USDT, &USER, 1, 1_000_000, 90);
 
 		assert_eq!(f.breadth, 5);
 		assert_eq!(flow_zone(&f, &limits()), Zone::Suspicious);
 	}
 
 	#[test]
+	fn flows_should_count_pending_borrows_when_the_window_does_not_hold_them_yet() {
+		let mut flows = Flows::default();
+		flows.push(100, USDT, OTHER, 100, 50);
+		let pending = [(USDT, OTHER, 400), (DOT, USER, 1)];
+
+		let f = flows.assess(&pending, &USDT, &USER, 100, 500, 90);
+
+		assert_eq!(
+			f,
+			Flow {
+				tx_share: 0.2,
+				window_share: 0.6,
+				breadth: 2
+			}
+		);
+	}
+
+	#[test]
 	fn flows_should_be_clear_when_borrow_is_small_against_liquidity() {
-		let f = Flows::default().assess(&USDT, &USER, 10, 1_000, 0);
+		let f = Flows::default().assess(&[], &USDT, &USER, 10, 1_000, 0);
 
 		assert_eq!(
 			f,
@@ -1118,7 +1157,7 @@ mod tests {
 		flows.push(100, USDT, USER, 900, 50);
 		flows.push(200, DOT, USER, 1, 50);
 
-		let f = flows.assess(&USDT, &USER, 10, 1_000, 150);
+		let f = flows.assess(&[], &USDT, &USER, 10, 1_000, 150);
 
 		assert_eq!(f.window_share, 0.01);
 		assert_eq!(f.breadth, 2);
@@ -1167,7 +1206,7 @@ mod tests {
 
 		flows.rewind(101);
 
-		assert_eq!(flows.assess(&USDT, &USER, 100, 800, 0).window_share, 200.0 / 900.0);
+		assert_eq!(flows.assess(&[], &USDT, &USER, 100, 800, 0).window_share, 200.0 / 900.0);
 	}
 
 	#[test]

@@ -9,10 +9,10 @@ use crate::quotes::{QuoteViews, Quotes, Windows};
 use crate::transport::Transport;
 use cerebro_core::accounts::{evm_account, ProtocolAccounts};
 use cerebro_core::lending::{
-	self, Action, Ceilings, Finding, Flows, GainSource, History, Leg, Limits, Position, PriceView, QuoteState,
+	self, Action, Borrow, Ceilings, Finding, Flows, GainSource, History, Leg, Limits, Position, PriceView, QuoteState,
 	RootKind, Side, Zone,
 };
-use cerebro_core::model::{ChainEvent, StateDelta};
+use cerebro_core::model::{ChainEvent, FlowHop, StateDelta};
 use cerebro_core::{AccountId, AssetId, EvmAddress};
 use hydradx_runtime::Runtime;
 use sp_core::{H160, H256, U256};
@@ -316,7 +316,7 @@ pub struct Snapshot {
 	views: Vec<Option<PriceView>>,
 	quotes: QuoteViews,
 	prev: Vec<Option<f64>>,
-	flagged: BTreeSet<AccountId>,
+	flagged: BTreeMap<AccountId, u32>,
 }
 
 const OFFSET_SLOWDOWN: f64 = 20.0;
@@ -432,7 +432,7 @@ impl Watch {
 			views: self.views(m, prices, number, cfg, &quotes),
 			quotes,
 			prev: m.reserves.iter().map(|r| self.history.last(&r.asset.0)).collect(),
-			flagged: self.flagged.keys().copied().collect(),
+			flagged: self.flagged.clone(),
 		}
 	}
 
@@ -475,10 +475,7 @@ impl Watch {
 				.or_insert(ratio);
 		}
 		self.learned_at = self.learned_at.max(o.number);
-		let until = o.number.saturating_add(cfg.watch_blocks);
-		for a in o.tainted {
-			self.flagged.entry(a).or_insert(until);
-		}
+		watch_longer(&mut self.flagged, o.tainted);
 		self.flagged.retain(|_, last| *last >= o.number);
 		self.wanted.retain(|_, last| *last >= o.number);
 		let wanted = &self.wanted;
@@ -626,9 +623,96 @@ fn quotes_off(
 	})
 }
 
+/// The legs the market's own pool logged: any contract can log the same events.
+fn from_pool<'a>(legs: &'a [RawDebtLeg], m: &'a Market) -> impl Iterator<Item = &'a RawDebtLeg> {
+	legs.iter().filter(|l| l.emitter == m.pool)
+}
+
 /// Accounts whose position a leg loosens: borrowers and those withdrawing collateral.
-fn loosened(legs: &[RawDebtLeg]) -> BTreeSet<EvmAddress> {
-	legs.iter().filter(|l| l.amount > 0).map(|l| l.who).collect()
+fn loosened(legs: &[RawDebtLeg], m: &Market) -> BTreeSet<EvmAddress> {
+	from_pool(legs, m).filter(|l| l.amount > 0).map(|l| l.who).collect()
+}
+
+fn borrows(legs: &[RawDebtLeg], m: &Market) -> Vec<Borrow> {
+	from_pool(legs, m)
+		.filter(|l| !l.collateral && l.amount > 0)
+		.map(|l| (l.reserve.0, l.who, l.amount as u128))
+		.collect()
+}
+
+fn watch_longer(flagged: &mut BTreeMap<AccountId, u32>, more: BTreeMap<AccountId, u32>) {
+	for (account, until) in more {
+		let last = flagged.entry(account).or_insert(until);
+		*last = (*last).max(until);
+	}
+}
+
+/// Accounts that receive funds from an account under watch, each with the watch it inherits:
+/// however far the funds travel, the watch ends with the first sender's. `watched` gives the
+/// last block of an account's watch.
+// ponytail: the floor is per transfer, so pieces below it pass unseen; add them up per recipient
+// if splitting has to be caught.
+fn taint<T: Transport>(
+	t: &T,
+	at: H256,
+	hops: &[FlowHop],
+	watched: impl Fn(&AccountId) -> Option<u32>,
+	protocol: &ProtocolAccounts,
+	limits: &Limits,
+) -> BTreeMap<AccountId, u32> {
+	let mut found = BTreeMap::new();
+	if !hops.iter().any(|h| watched(&h.from).is_some()) {
+		return found;
+	}
+	let prices = Prices::fetch(t, at, hops.iter().map(|h| h.asset));
+	let floor = (limits.taint_usd * 1_000_000.0) as i128;
+	for h in hops {
+		let Some(until) = watched(&h.from).max(found.get(&h.from).copied()) else {
+			continue;
+		};
+		// An asset nobody prices passes nothing on: anyone can register one and send it around.
+		let worth = prices.value_usdt(h.asset, i128::try_from(h.amount).unwrap_or(i128::MAX));
+		if !protocol.contains(&h.to) && worth.is_some_and(|usd| usd >= floor) {
+			watch_longer(&mut found, [(h.to, until)].into());
+		}
+	}
+	found
+}
+
+/// What the transactions already kept in the block being built add to the [`Watch`]. It lives and
+/// dies with that block: the watch itself learns from imported blocks only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Local {
+	pub borrows: Vec<Borrow>,
+	/// Accounts that received watched funds → last block of the watch they inherit.
+	pub flagged: BTreeMap<AccountId, u32>,
+}
+
+impl Local {
+	pub fn merge(&mut self, other: Local) {
+		self.borrows.extend(other.borrows);
+		watch_longer(&mut self.flagged, other.flagged);
+	}
+}
+
+/// What the transaction adds to [`Local`] once it is kept in the block.
+pub fn adds<T: Transport>(
+	t: &T,
+	at: H256,
+	m: &Market,
+	tx: &Tx,
+	w: &Watch,
+	protocol: &ProtocolAccounts,
+	cfg: &ScreenCfg,
+) -> Local {
+	let mut local = Local::default();
+	if on(cfg.ceilings.flow) {
+		local.borrows = borrows(tx.legs, m);
+	}
+	if on(cfg.ceilings.exit) {
+		local.flagged = taint(t, at, tx.hops, |a| tx.watched(w, a), protocol, &cfg.limits);
+	}
+	local
 }
 
 /// One transaction as the screen sees it.
@@ -638,12 +722,27 @@ pub struct Tx<'a> {
 	pub delta: &'a StateDelta,
 	pub legs: &'a [RawDebtLeg],
 	pub actor: Option<AccountId>,
+	/// The transaction's transfers in event order.
+	pub hops: &'a [FlowHop],
+	pub kept: &'a Local,
 	/// The oracle's answers right before the transaction, when the caller knows them.
 	pub before: Option<&'a [Option<f64>]>,
 	/// When the judgement reads the outside quotes.
 	pub clock: Instant,
 	/// Deferred before: a degraded quote no longer counts against it.
 	pub deferred: bool,
+}
+
+impl Tx<'_> {
+	/// The last block of `account`'s watch, if it is under one at this transaction's block.
+	fn watched(&self, w: &Watch, account: &AccountId) -> Option<u32> {
+		[w.flagged.get(account), self.kept.flagged.get(account)]
+			.into_iter()
+			.flatten()
+			.copied()
+			.filter(|last| self.number <= *last)
+			.max()
+	}
 }
 
 pub struct Screened {
@@ -669,7 +768,7 @@ pub fn screen<T: Transport>(t: &T, at: H256, m: &Market, tx: &Tx, w: &Watch, cfg
 			}
 		}
 	}
-	let users = loosened(tx.legs);
+	let users = loosened(tx.legs, m);
 	let positions = on(cfg.ceilings.health) || on(cfg.ceilings.gain) || on(cfg.ceilings.outside);
 	let prices =
 		((on(cfg.ceilings.price) && wrote_evm) || (positions && !users.is_empty())).then(|| oracle_prices(t, m, at));
@@ -689,8 +788,10 @@ pub fn screen<T: Transport>(t: &T, at: H256, m: &Market, tx: &Tx, w: &Watch, cfg
 	}
 	if on(cfg.ceilings.flow) {
 		let since = tx.number.saturating_sub(cfg.flow_window);
-		for leg in tx.legs.iter().filter(|l| !l.collateral && l.amount > 0) {
-			let Some(r) = m.reserves.iter().find(|r| r.asset == leg.reserve) else {
+		let asked = borrows(tx.legs, m);
+		let pairs: BTreeSet<(EvmAddress, EvmAddress)> = asked.iter().map(|(r, u, _)| (*r, *u)).collect();
+		for (reserve, user) in pairs {
+			let Some(r) = m.reserves.iter().find(|r| r.asset.0 == reserve) else {
 				continue;
 			};
 			let free = r
@@ -699,12 +800,17 @@ pub fn screen<T: Transport>(t: &T, at: H256, m: &Market, tx: &Tx, w: &Watch, cfg
 			let Some((free, _)) = free else {
 				continue;
 			};
-			let flow = w.flows.assess(&r.asset.0, &leg.who, leg.amount as u128, *free, since);
+			// `free` is what the reserve held before the transaction: its legs on this reserve
+			// are one borrow against it, however many they are.
+			let (here, elsewhere): (Vec<Borrow>, Vec<Borrow>) = asked.iter().copied().partition(|b| b.0 == reserve);
+			let amount = here.iter().fold(0u128, |sum, b| sum.saturating_add(b.2));
+			let pending = [tx.kept.borrows.as_slice(), elsewhere.as_slice()].concat();
+			let flow = w.flows.assess(&pending, &reserve, &user, amount, *free, since);
 			let zone = lending::flow_zone(&flow, &cfg.limits);
 			if zone > Zone::Clear || cfg.report_clear {
 				findings.push(Finding::Flow {
-					reserve: r.asset.0,
-					user: leg.who,
+					reserve,
+					user,
 					flow,
 					zone,
 				});
@@ -712,12 +818,16 @@ pub fn screen<T: Transport>(t: &T, at: H256, m: &Market, tx: &Tx, w: &Watch, cfg
 		}
 	}
 	if on(cfg.ceilings.exit) && tx.delta.xcm_out {
-		if let Some(account) = tx
+		// The signer may be a proxy: whoever's funds fell in a transaction that sends a message
+		// off chain is leaving too.
+		let debited = tx.delta.balances.iter().filter(|(_, (pre, post))| post < pre);
+		let leaving: BTreeSet<AccountId> = tx
 			.actor
-			.filter(|a| w.flagged.get(a).is_some_and(|last| tx.number <= *last))
-		{
-			findings.push(Finding::Exit { account });
-		}
+			.into_iter()
+			.chain(debited.map(|((who, _), _)| *who))
+			.filter(|a| tx.watched(w, a).is_some())
+			.collect();
+		findings.extend(leaving.into_iter().map(|account| Finding::Exit { account }));
 	}
 	Screened { findings, prices }
 }
@@ -728,11 +838,11 @@ pub struct Observation {
 	pub number: u32,
 	pub prices: Vec<Option<f64>>,
 	pub pool: BTreeMap<EvmAddress, f64>,
-	/// `(reserve, user, amount)` of every borrow in the block.
-	pub borrows: Vec<(EvmAddress, EvmAddress, u128)>,
+	pub borrows: Vec<Borrow>,
 	pub findings: Vec<Finding>,
-	/// Accounts that received funds from an account under watch.
-	pub tainted: Vec<AccountId>,
+	/// Accounts that received funds from an account under watch → last block of the watch they
+	/// inherit.
+	pub tainted: BTreeMap<AccountId, u32>,
 }
 
 /// Sample the witnesses at an imported block and apply the price and health rules to it as a
@@ -768,23 +878,28 @@ pub fn observe<T: Transport>(
 		.and_then(|raw| decode::decode_events(&raw).ok())
 		.unwrap_or_default();
 	let mut legs = Vec::new();
-	let mut tainted = Vec::new();
+	let mut hops = Vec::new();
 	for (_, event, leg) in events {
 		legs.extend(leg);
 		if let ChainEvent::Transfer(leg) = event {
 			if let (Some(from), Some(to)) = (leg.from, leg.to) {
-				if snap.flagged.contains(&from) && !protocol.contains(&to) {
-					tainted.push(to);
-				}
+				hops.push(FlowHop {
+					from,
+					to,
+					asset: leg.asset,
+					amount: leg.amount,
+				});
 			}
 		}
 	}
+	let watched = |a: &AccountId| snap.flagged.get(a).copied().filter(|last| number <= *last);
+	let tainted = taint(t, at, &hops, watched, protocol, &cfg.limits);
 	if on(cfg.ceilings.health) || on(cfg.ceilings.gain) || on(cfg.ceilings.outside) {
 		// An imported block is never deferred: a degraded quote is reported as it would delay.
 		position_findings(
 			t,
 			m,
-			&loosened(&legs),
+			&loosened(&legs, m),
 			&snap.views,
 			&snap.quotes,
 			false,
@@ -804,11 +919,7 @@ pub fn observe<T: Transport>(
 		number,
 		prices,
 		pool,
-		borrows: legs
-			.iter()
-			.filter(|l| !l.collateral && l.amount > 0)
-			.map(|l| (l.reserve.0, l.who, l.amount as u128))
-			.collect(),
+		borrows: borrows(&legs, m),
 		findings,
 		tainted,
 	}
@@ -1008,10 +1119,18 @@ mod tests {
 	const SPY: H160 = H160([0x11; 20]);
 	const USDT: H160 = H160([0x22; 20]);
 	const USER: H160 = H160([0x99; 20]);
+	static NO_LOCAL: Local = Local {
+		borrows: Vec::new(),
+		flagged: BTreeMap::new(),
+	};
 
 	/// Answers EVM calls from a table keyed by `(contract, calldata)`.
 	#[derive(Default)]
-	struct Calls(BTreeMap<([u8; 20], Vec<u8>), Vec<u8>>, std::cell::Cell<u32>);
+	struct Calls(
+		BTreeMap<([u8; 20], Vec<u8>), Vec<u8>>,
+		std::cell::Cell<u32>,
+		BTreeMap<Vec<u8>, Vec<u8>>,
+	);
 
 	impl Calls {
 		fn on(&mut self, to: H160, selector: [u8; 4], args: &[[u8; 32]], out: Vec<[u8; 32]>) {
@@ -1023,7 +1142,7 @@ mod tests {
 
 	impl Transport for Calls {
 		fn storage_many(&self, keys: &[Vec<u8>], _at: BlockHash) -> Result<Vec<Option<Vec<u8>>>, String> {
-			Ok(vec![None; keys.len()])
+			Ok(keys.iter().map(|k| self.2.get(k).cloned()).collect())
 		}
 		fn evm_view(&self, to: [u8; 20], data: &[u8], _at: BlockHash) -> Result<Vec<u8>, String> {
 			self.1.set(self.1.get() + 1);
@@ -1180,6 +1299,7 @@ mod tests {
 
 	fn borrow(amount: i128) -> RawDebtLeg {
 		RawDebtLeg {
+			emitter: POOL,
 			who: USER.0,
 			reserve: USDT,
 			amount,
@@ -1224,6 +1344,8 @@ mod tests {
 			delta: &delta,
 			legs: &[],
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1258,6 +1380,8 @@ mod tests {
 			delta: &delta,
 			legs: &[],
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1281,6 +1405,8 @@ mod tests {
 			delta: &delta,
 			legs: &legs,
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1314,6 +1440,8 @@ mod tests {
 			delta: &delta,
 			legs: &legs,
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1362,6 +1490,8 @@ mod tests {
 			delta: &delta,
 			legs: &legs,
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1398,6 +1528,8 @@ mod tests {
 			delta: &delta,
 			legs: &[],
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1443,6 +1575,8 @@ mod tests {
 			delta: &delta,
 			legs: &[],
 			actor: Some(actor),
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1612,7 +1746,7 @@ mod tests {
 		w.apply(at(738.96235349, vec![]), &m, &cfg());
 
 		assert_eq!(w.history.range(&SPY.0, 0), Some((738.96235349, 738.96235349)));
-		assert_eq!(w.flows.assess(&USDT.0, &USER.0, 100, 1_000, 0).window_share, 0.1);
+		assert_eq!(w.flows.assess(&[], &USDT.0, &USER.0, 100, 1_000, 0).window_share, 0.1);
 	}
 
 	#[test]
@@ -1640,6 +1774,8 @@ mod tests {
 			delta: &delta,
 			legs: &legs,
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1726,6 +1862,8 @@ mod tests {
 			delta: &delta,
 			legs: &legs,
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1762,6 +1900,8 @@ mod tests {
 			delta: &delta,
 			legs: &legs,
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1819,6 +1959,8 @@ mod tests {
 			delta: &delta,
 			legs: &legs,
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock: Instant::now(),
 			deferred: false,
@@ -1947,6 +2089,8 @@ mod tests {
 			delta,
 			legs,
 			actor: None,
+			hops: &[],
+			kept: &NO_LOCAL,
 			before: None,
 			clock,
 			deferred,
@@ -1955,6 +2099,7 @@ mod tests {
 
 	fn leg(reserve: H160, amount: i128, collateral: bool) -> RawDebtLeg {
 		RawDebtLeg {
+			emitter: POOL,
 			who: USER.0,
 			reserve,
 			amount,
@@ -2425,5 +2570,402 @@ mod tests {
 		};
 
 		assert_eq!(describe(&step, &market())["outsideSource"], "feed");
+	}
+
+	const USDT_ID: AssetId = 10;
+	const ATOKEN: H160 = H160([0x33; 20]);
+	const STRANGER: H160 = H160([0x66; 20]);
+	const A: AccountId = [1; 32];
+	const B: AccountId = [2; 32];
+	const C: AccountId = [3; 32];
+	const USDT_100K: u128 = 100_000_000_000;
+
+	/// A chain whose current block holds `events` and whose registry gives USDT six decimals.
+	fn block_with(events: Vec<hydradx_runtime::RuntimeEvent>) -> Calls {
+		use codec::Encode;
+		let records: Vec<decode::EventRecord> = events
+			.into_iter()
+			.map(|event| decode::EventRecord {
+				phase: frame_system::Phase::ApplyExtrinsic(1),
+				event,
+				topics: vec![],
+			})
+			.collect();
+		let usdt = pallet_asset_registry::AssetDetails::<<Runtime as pallet_asset_registry::Config>::StringLimit> {
+			name: None,
+			asset_type: pallet_asset_registry::AssetType::Token,
+			existential_deposit: 1,
+			symbol: None,
+			decimals: Some(6),
+			xcm_rate_limit: None,
+			is_sufficient: true,
+		};
+		let mut t = Calls::default();
+		t.2.insert(
+			[sp_core::twox_128(b"System"), sp_core::twox_128(b"Events")].concat(),
+			records.encode(),
+		);
+		t.2.insert(
+			pallet_asset_registry::Assets::<Runtime>::hashed_key_for(USDT_ID),
+			usdt.encode(),
+		);
+		t
+	}
+
+	fn sent(asset: AssetId, from: AccountId, to: AccountId, amount: u128) -> hydradx_runtime::RuntimeEvent {
+		hydradx_runtime::RuntimeEvent::Tokens(orml_tokens::Event::Transfer {
+			currency_id: asset,
+			from: from.into(),
+			to: to.into(),
+			amount,
+		})
+	}
+
+	fn borrow_log(emitter: H160, amount: u64) -> hydradx_runtime::RuntimeEvent {
+		hydradx_runtime::RuntimeEvent::EVM(pallet_evm::Event::Log {
+			log: pallet_evm::Log {
+				address: emitter,
+				topics: vec![
+					H256(decode::AAVE_BORROW_SIG),
+					H256(address_word(&USDT)),
+					H256(address_word(&USER)),
+				],
+				data: [number_word(0), number_word(amount)].concat(),
+			},
+		})
+	}
+
+	fn observed(t: &Calls, w: &Watch) -> Observation {
+		let m = market();
+		let prices = vec![None; 3];
+		let snap = w.snapshot(&m, &prices, 99, &cfg(), Instant::now());
+		observe(
+			t,
+			H256::zero(),
+			99,
+			&m,
+			&ProtocolAccounts::default(),
+			prices,
+			&snap,
+			&cfg(),
+		)
+	}
+
+	/// The accounts under watch once block 99 with `events` is observed, `A` being watched up to
+	/// block `until` before it.
+	fn watched_after(events: Vec<hydradx_runtime::RuntimeEvent>, until: u32) -> BTreeMap<AccountId, u32> {
+		let mut w = Watch::default();
+		w.flagged.insert(A, until);
+		let o = observed(&block_with(events), &w);
+		w.apply(o, &market(), &cfg());
+		w.flagged
+	}
+
+	#[test]
+	fn observe_should_watch_second_recipient_when_watched_funds_are_forwarded_twice_in_one_block() {
+		let flagged = watched_after(
+			vec![sent(USDT_ID, A, B, USDT_100K), sent(USDT_ID, B, C, USDT_100K)],
+			200,
+		);
+
+		assert_eq!(flagged, BTreeMap::from([(A, 200), (B, 200), (C, 200)]));
+	}
+
+	#[test]
+	fn observe_should_end_recipients_watch_with_the_senders_when_funds_are_passed_on() {
+		let flagged = watched_after(vec![sent(USDT_ID, A, B, USDT_100K)], 150);
+
+		assert_eq!(flagged, BTreeMap::from([(A, 150), (B, 150)]));
+	}
+
+	#[test]
+	fn observe_should_watch_recipient_when_transfer_is_worth_the_floor() {
+		let flagged = watched_after(vec![sent(USDT_ID, A, B, 1_000_000_000)], 200);
+
+		assert_eq!(flagged, BTreeMap::from([(A, 200), (B, 200)]));
+	}
+
+	#[test]
+	fn observe_should_not_watch_recipient_when_transfer_is_worth_less_than_the_floor() {
+		let flagged = watched_after(vec![sent(USDT_ID, A, B, 999_999_999)], 200);
+
+		assert_eq!(flagged, BTreeMap::from([(A, 200)]));
+	}
+
+	#[test]
+	fn observe_should_not_watch_recipient_when_transferred_asset_has_no_price() {
+		let flagged = watched_after(vec![sent(999, A, B, u128::MAX / 2)], 200);
+
+		assert_eq!(flagged, BTreeMap::from([(A, 200)]));
+	}
+
+	#[test]
+	fn observe_should_ignore_borrow_log_when_another_contract_emitted_it() {
+		let o = observed(&block_with(vec![borrow_log(STRANGER, 1_000_000)]), &Watch::default());
+
+		assert_eq!(o.borrows, vec![]);
+	}
+
+	// Guard: holds before and after the emitter check.
+	#[test]
+	fn observe_should_record_borrow_when_the_pool_emitted_it() {
+		let o = observed(&block_with(vec![borrow_log(POOL, 1_000_000)]), &Watch::default());
+
+		assert_eq!(o.borrows, vec![(USDT.0, USER.0, 1_000_000)]);
+	}
+
+	fn flow_market() -> Market {
+		let mut m = market();
+		m.reserves[0].asset_id = Some(USDT_ID);
+		m.reserves[0].atoken = ATOKEN;
+		m
+	}
+
+	fn only_flow() -> ScreenCfg {
+		only(Ceilings {
+			flow: Action::Defer,
+			..NONE
+		})
+	}
+
+	/// The writes of a transaction that takes `taken` from a USDT reserve holding `free`.
+	fn lent_out(free: u128, taken: u128) -> StateDelta {
+		StateDelta {
+			balances: [((evm_account(&ATOKEN.0), USDT_ID), (free, free - taken))].into(),
+			..Default::default()
+		}
+	}
+
+	fn usdt_flow(tx_share: f64, window_share: f64, breadth: usize) -> Finding {
+		Finding::Flow {
+			reserve: USDT.0,
+			user: USER.0,
+			flow: lending::Flow {
+				tx_share,
+				window_share,
+				breadth,
+			},
+			zone: Zone::Suspicious,
+		}
+	}
+
+	fn flow_findings(delta: &StateDelta, legs: &[RawDebtLeg], kept: &Local, cfg: &ScreenCfg) -> Vec<Finding> {
+		let tx = Tx {
+			kept,
+			..tx_at(delta, legs, Instant::now(), false)
+		};
+		screen(
+			&Calls::default(),
+			H256::zero(),
+			&flow_market(),
+			&tx,
+			&Watch::default(),
+			cfg,
+		)
+		.findings
+	}
+
+	#[test]
+	fn screen_should_find_flow_when_one_transaction_splits_a_large_borrow_into_small_legs() {
+		let legs = vec![borrow(100); 6];
+
+		let findings = flow_findings(&lent_out(1_000, 600), &legs, &NO_LOCAL, &only_flow());
+
+		assert_eq!(findings, vec![usdt_flow(0.6, 0.6, 1)]);
+	}
+
+	#[test]
+	fn screen_should_find_flow_when_borrows_kept_earlier_in_the_block_took_half_the_reserve() {
+		let kept = Local {
+			borrows: vec![(USDT.0, [0x77; 20], 100); 5],
+			..Default::default()
+		};
+
+		let findings = flow_findings(&lent_out(500, 100), &[borrow(100)], &kept, &only_flow());
+
+		assert_eq!(findings, vec![usdt_flow(0.2, 0.6, 1)]);
+	}
+
+	#[test]
+	fn screen_should_count_breadth_when_one_transaction_borrows_from_several_reserves() {
+		let mut cfg = only_flow();
+		cfg.limits.flow_breadth = 2;
+		let legs = [borrow(10), leg(SPY, 1, false)];
+
+		let findings = flow_findings(&lent_out(1_000, 10), &legs, &NO_LOCAL, &cfg);
+
+		assert_eq!(findings, vec![usdt_flow(0.01, 0.01, 2)]);
+	}
+
+	#[test]
+	fn screen_should_ignore_borrow_leg_when_another_contract_emitted_it() {
+		let forged = RawDebtLeg {
+			emitter: STRANGER,
+			..borrow(600)
+		};
+
+		let findings = flow_findings(&lent_out(1_000, 0), &[forged], &NO_LOCAL, &only_flow());
+
+		assert_eq!(findings, vec![]);
+	}
+
+	fn only_exit() -> ScreenCfg {
+		only(Ceilings {
+			exit: Action::Hold,
+			..NONE
+		})
+	}
+
+	/// The exit findings of a transaction signed by `actor` that queues a message off chain.
+	fn exits(balances: &[(AccountId, (u128, u128))], actor: AccountId, w: &Watch, kept: &Local) -> Vec<Finding> {
+		let delta = StateDelta {
+			xcm_out: true,
+			balances: balances.iter().map(|(who, v)| ((*who, USDT_ID), *v)).collect(),
+			..Default::default()
+		};
+		let tx = Tx {
+			actor: Some(actor),
+			kept,
+			..tx_at(&delta, &[], Instant::now(), false)
+		};
+		screen(&Calls::default(), H256::zero(), &market(), &tx, w, &only_exit()).findings
+	}
+
+	fn watching(who: AccountId) -> Watch {
+		let mut w = Watch::default();
+		w.flagged.insert(who, 120);
+		w
+	}
+
+	#[test]
+	fn screen_should_find_exit_when_watched_accounts_funds_leave_through_another_signer() {
+		let findings = exits(&[(A, (100, 40)), (B, (10, 9))], B, &watching(A), &NO_LOCAL);
+
+		assert_eq!(findings, vec![Finding::Exit { account: A }]);
+	}
+
+	// Guard: holds before and after the rule looks at whose funds leave.
+	#[test]
+	fn screen_should_not_find_exit_when_watched_account_only_receives_from_the_signer() {
+		let findings = exits(&[(A, (40, 100)), (B, (100, 40))], B, &watching(A), &NO_LOCAL);
+
+		assert_eq!(findings, vec![]);
+	}
+
+	// Guard: holds before and after the rule looks at whose funds leave.
+	#[test]
+	fn screen_should_find_one_exit_when_watched_signer_sends_its_own_funds() {
+		let findings = exits(&[(A, (100, 40))], A, &watching(A), &NO_LOCAL);
+
+		assert_eq!(findings, vec![Finding::Exit { account: A }]);
+	}
+
+	#[test]
+	fn screen_should_find_exit_when_signer_received_watched_funds_earlier_in_the_block() {
+		let kept = Local {
+			flagged: [(B, 120)].into(),
+			..Default::default()
+		};
+
+		let findings = exits(&[(B, (100, 40))], B, &Watch::default(), &kept);
+
+		assert_eq!(findings, vec![Finding::Exit { account: B }]);
+	}
+
+	fn hop(from: AccountId, to: AccountId, amount: u128) -> FlowHop {
+		FlowHop {
+			from,
+			to,
+			asset: USDT_ID,
+			amount,
+		}
+	}
+
+	fn added(legs: &[RawDebtLeg], hops: &[FlowHop], number: u32, w: &Watch, kept: &Local) -> Local {
+		let delta = StateDelta::default();
+		let tx = Tx {
+			number,
+			hops,
+			kept,
+			..tx_at(&delta, legs, Instant::now(), false)
+		};
+		adds(
+			&block_with(vec![]),
+			H256::zero(),
+			&market(),
+			&tx,
+			w,
+			&ProtocolAccounts::default(),
+			&cfg(),
+		)
+	}
+
+	#[test]
+	fn adds_should_carry_borrows_when_the_pool_logged_them() {
+		let forged = RawDebtLeg {
+			emitter: STRANGER,
+			..borrow(900)
+		};
+		let legs = [borrow(100), forged, borrow(-5), leg(USDT, 7, true)];
+
+		let local = added(&legs, &[], 100, &Watch::default(), &NO_LOCAL);
+
+		assert_eq!(
+			local,
+			Local {
+				borrows: vec![(USDT.0, USER.0, 100)],
+				flagged: BTreeMap::new(),
+			}
+		);
+	}
+
+	#[test]
+	fn adds_should_carry_the_watch_when_transaction_passes_watched_funds_on() {
+		let hops = [hop(A, B, USDT_100K), hop(B, C, USDT_100K)];
+
+		let local = added(&[], &hops, 100, &watching(A), &NO_LOCAL);
+
+		assert_eq!(local.flagged, BTreeMap::from([(B, 120), (C, 120)]));
+	}
+
+	#[test]
+	fn adds_should_carry_the_watch_when_sender_received_watched_funds_earlier_in_the_block() {
+		let kept = Local {
+			flagged: [(B, 120)].into(),
+			..Default::default()
+		};
+
+		let local = added(&[], &[hop(B, C, USDT_100K)], 100, &Watch::default(), &kept);
+
+		assert_eq!(local.flagged, BTreeMap::from([(C, 120)]));
+	}
+
+	// Guard: holds before and after the watch is carried.
+	#[test]
+	fn adds_should_carry_no_watch_when_the_senders_watch_has_ended() {
+		let local = added(&[], &[hop(A, B, USDT_100K)], 121, &watching(A), &NO_LOCAL);
+
+		assert_eq!(local.flagged, BTreeMap::new());
+	}
+
+	#[test]
+	fn merge_should_keep_the_longer_watch_when_an_account_is_passed_funds_twice() {
+		let mut local = Local {
+			borrows: vec![(USDT.0, USER.0, 1)],
+			flagged: [(B, 120)].into(),
+		};
+
+		local.merge(Local {
+			borrows: vec![(SPY.0, USER.0, 2)],
+			flagged: [(B, 300), (C, 130)].into(),
+		});
+
+		assert_eq!(
+			local,
+			Local {
+				borrows: vec![(USDT.0, USER.0, 1), (SPY.0, USER.0, 2)],
+				flagged: [(B, 300), (C, 130)].into(),
+			}
+		);
 	}
 }

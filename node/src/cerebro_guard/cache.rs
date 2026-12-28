@@ -24,7 +24,8 @@ pub struct Caches {
 }
 
 pub fn load<T: Transport>(t: &T, at: H256, number: u32) -> Result<Caches, String> {
-	let protocol = accounts::fetch(t, at)?;
+	let mut protocol = accounts::fetch(t, at)?;
+	protocol.bonds = accounts::bonds(t, at)?;
 	let contracts = balance::build_contract_map(t, at);
 	let atoken_of = balance::build_underlying_to_atoken(t, &contracts, at);
 	let market = mm::load(t, &contracts, at)

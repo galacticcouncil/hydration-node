@@ -4,12 +4,13 @@
 use super::hold::Held;
 use super::outside::{self, OutsideConfig};
 use super::{lock, shadow, Session, Shared, Stage};
+use cerebro_core::accounts::ProtocolAccounts;
 use cerebro_core::lending::{
 	gain_zone, health_zone, settle, Action, Ceilings, Finding, Gain, GainSource, Limits, QuoteState, Zone,
 };
 use cerebro_hydration::decode::RawDebtLeg;
 use cerebro_hydration::guard::{Candidate, Judgement, POST};
-use cerebro_hydration::mm::{self, Market, ScreenCfg, Screened, Tx};
+use cerebro_hydration::mm::{self, Local, Market, ScreenCfg, Screened, Tx};
 use cerebro_hydration::quotes::Windows;
 use cerebro_hydration::Transport;
 use sp_core::H256;
@@ -267,6 +268,9 @@ impl LendingConfig {
 pub struct LendCtx<'a> {
 	pub shared: &'a Shared,
 	pub market: &'a Market,
+	pub protocol: &'a ProtocolAccounts,
+	/// What the transactions kept in this block so far added.
+	pub local: &'a Local,
 	pub number: u32,
 	/// The oracle's answers right before the transaction, when the session knows them.
 	pub before: Option<&'a [Option<f64>]>,
@@ -280,6 +284,8 @@ pub struct Lent {
 	pub prices: Option<Vec<Option<f64>>>,
 	pub action: Action,
 	pub actor: Option<[u8; 32]>,
+	/// What the transaction adds to the block's [`Local`] if it is kept.
+	pub adds: Local,
 	pub age: Option<u32>,
 	pub took: Duration,
 }
@@ -293,12 +299,19 @@ impl LendCtx<'_> {
 			delta: cand.delta.as_ref()?,
 			legs,
 			actor: cand.flows.signer,
+			hops: &cand.flows.transfers,
+			kept: self.local,
 			before: self.before,
 			clock: Instant::now(),
 			deferred: self.age.is_some(),
 		};
-		let Screened { findings, prices } =
-			mm::screen(t, H256(POST), self.market, &tx, &lock(&self.shared.watch), &cfg.screen);
+		let (Screened { findings, prices }, adds) = {
+			let watch = lock(&self.shared.watch);
+			(
+				mm::screen(t, H256(POST), self.market, &tx, &watch, &cfg.screen),
+				mm::adds(t, H256(POST), self.market, &tx, &watch, self.protocol, &cfg.screen),
+			)
+		};
 		let action = settle(
 			cfg.screen.ceilings.decide(&findings),
 			self.age,
@@ -310,6 +323,7 @@ impl LendCtx<'_> {
 			prices,
 			action,
 			actor: cand.flows.signer,
+			adds,
 			age: self.age,
 			took: started.elapsed(),
 		})
@@ -456,6 +470,7 @@ impl Session<'_> {
 			findings,
 			prices: None,
 			actor: j.signer,
+			adds: Local::default(),
 			age,
 			took: Duration::ZERO,
 		};

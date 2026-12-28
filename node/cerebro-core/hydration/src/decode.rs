@@ -17,6 +17,8 @@ pub type Decoded = (Phase, ChainEvent, Option<RawDebtLeg>);
 /// A raw Aave debt leg before reserve→asset resolution (which needs chain access).
 #[derive(Clone)]
 pub struct RawDebtLeg {
+	/// The contract that logged the event. Any contract can log the market's events.
+	pub emitter: H160,
 	pub who: EvmAddress,
 	pub reserve: H160,
 	pub amount: i128,
@@ -429,7 +431,8 @@ fn legs_of(ev: &RuntimeEvent) -> Vec<TransferLeg> {
 
 // ---- Aave EVM-log parsing (topic0 = keccak of the event signature) ----
 
-const AAVE_BORROW_SIG: [u8; 32] = hex_literal(b"b3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0");
+pub(crate) const AAVE_BORROW_SIG: [u8; 32] =
+	hex_literal(b"b3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0");
 const AAVE_REPAY_SIG: [u8; 32] = hex_literal(b"a534c8dbe71f871f9f3530e97a74601fea17b426cae02e1c5aee42c96c784051");
 const AAVE_WITHDRAW_SIG: [u8; 32] = hex_literal(b"3115d1449a7b732c986cba18244e897a450f61e1bb8d589cd2e69e6c8924f9f7");
 const AAVE_SUPPLY_SIG: [u8; 32] = hex_literal(b"2b627736bca15cd5381dcf80b0bf11fd197d01a037c52b927a881a10fb73ba61");
@@ -474,6 +477,7 @@ fn raw_debt_leg(ev: &RuntimeEvent) -> Option<RawDebtLeg> {
 		return None;
 	};
 	Some(RawDebtLeg {
+		emitter: log.address,
 		who: who.0,
 		reserve,
 		amount,

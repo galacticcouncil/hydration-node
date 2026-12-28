@@ -676,6 +676,8 @@ pub struct Session<'a> {
 	budget: Budget,
 	/// The money-market oracle's answers at the block's current state, once known.
 	prices: Option<Vec<Option<f64>>>,
+	/// What the transactions kept so far add to the lending watch, for this block only.
+	local: mm::Local,
 	/// A transaction went in unscreened: the observer's sample of the parent no longer stands in
 	/// for the block's current state.
 	unscreened: bool,
@@ -847,6 +849,7 @@ impl<'a> Session<'a> {
 				shared.config.block_budget,
 			),
 			prices: None,
+			local: mm::Local::default(),
 			unscreened: false,
 			monitor: None,
 		}
@@ -1025,6 +1028,8 @@ where
 		let lend = market.map(|market| LendCtx {
 			shared: self.shared,
 			market,
+			protocol: &caches.protocol,
+			local: &self.local,
 			number,
 			before: self.prices.as_deref(),
 			age,
@@ -1107,7 +1112,8 @@ where
 				return Ok(GuardOutcome::Skipped);
 			}
 		}
-		let post_prices = lent.and_then(|l| l.prices);
+		let (post_prices, adds) = lent.map(|l| (l.prices, l.adds)).unzip();
+		let post_prices = post_prices.flatten();
 
 		let (mark, cand, plan, post) = match decided {
 			Pass1::Commit {
@@ -1128,6 +1134,7 @@ where
 				if post_prices.is_some() {
 					self.prices = post_prices;
 				}
+				self.local.merge(adds.unwrap_or_default());
 				return Ok(GuardOutcome::Pushed);
 			}
 			Pass1::Candidate(read) => {
@@ -1243,6 +1250,7 @@ where
 		if post_prices.is_some() {
 			self.prices = post_prices;
 		}
+		self.local.merge(adds.unwrap_or_default());
 		self.trades.extend(cand.flows.trades.iter().cloned());
 		self.record(hash, Some(cand.ext_index), &judgement, true, stage_us, false);
 		Ok(GuardOutcome::Pushed)
@@ -1426,6 +1434,7 @@ mod tests {
 				position: None,
 			}],
 			prices: None,
+			adds: Default::default(),
 			action: Action::Hold,
 			actor: Some([9; 32]),
 			age: None,
@@ -1671,6 +1680,7 @@ mod tests {
 				zone: Zone::Suspicious,
 			}],
 			prices: None,
+			adds: Default::default(),
 			action,
 			actor: Some([9; 32]),
 			age: None,

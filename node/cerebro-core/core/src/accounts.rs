@@ -7,7 +7,7 @@
 //! *enumeration*.
 
 use crate::{AccountId, AssetId, EvmAddress};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// An account's EVM identity for matching against EVM-log actors (Aave legs). An `ETH\0`-embedded
 /// account carries its H160 at bytes 4..24; a native account maps to its first 20 bytes (the
@@ -57,6 +57,8 @@ pub struct ProtocolAccounts {
 	pub stable_pools: Vec<(AssetId, AccountId)>,
 	pub xyk_accounts: HashSet<AccountId>,
 	pub omnipool_account: AccountId,
+	/// Bond asset → the asset the bonds account pays out when the bond is redeemed.
+	pub bonds: BTreeMap<AssetId, AssetId>,
 }
 
 impl ProtocolAccounts {
