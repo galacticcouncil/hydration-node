@@ -346,6 +346,11 @@ fn invert_sell_side_fees_uncapped(
 	}
 	// Safe: guarded by b_u256 >= sqrt_disc check above
 	let u_hp = (b_u256.saturating_sub(sqrt_disc)).checked_div(two_a)?;
-	let u = to_balance!(u_hp).ok()?;
-	u.checked_add(Balance::one())
+	let u = to_balance!(u_hp).ok()?.checked_add(Balance::one())?;
+	// Case A assumes the trade goes beyond the prior inflow (u > C). A root at or below C is not a
+	// solution of the forward fee; the caller then uses the capped formula.
+	if c_is_positive && u <= abs_c {
+		return None;
+	}
+	Some(u)
 }

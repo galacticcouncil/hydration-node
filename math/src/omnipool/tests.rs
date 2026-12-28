@@ -4839,4 +4839,137 @@ mod slip_fee_level {
 	fn calculate_buy_should_round_trip_when_both_levels_are_above_full() {
 		assert_buy_round_trip_at(255, 255);
 	}
+
+	/// `credited * (R * (1 - fee) - amount) > Q * amount`: the hub credited to the out subpool covers
+	/// what `amount` out requires.
+	fn is_funded(
+		out_state: &AssetReserveState<Balance>,
+		amount: Balance,
+		asset_fee: Permill,
+		credited: Balance,
+	) -> bool {
+		use primitive_types::U256;
+		let reserve_no_fee = (Permill::from_percent(100) - asset_fee).mul_floor(out_state.reserve);
+		U256::from(credited) * U256::from(reserve_no_fee - amount)
+			> U256::from(out_state.hub_reserve) * U256::from(amount)
+	}
+
+	// With a prior in-side inflow at or above (1 - protocol fee) of the level-scaled reserve, the
+	// uncapped fee curve peaks where the trade cancels the inflow. More output than that is only
+	// reachable at the capped price.
+	#[test]
+	fn calculate_buy_state_changes_should_charge_capped_price_when_output_exceeds_uncapped_peak() {
+		let (in_state, out_state) = (pool(Q0), pool(2 * Q0));
+		let protocol_fee = Permill::from_parts(2_500);
+		let mut slip = trade_slip(&in_state, 255, &out_state, 0, CAP);
+		slip.asset_in_delta = SignedBalance::Positive(500_000 * UNIT);
+		let amount = 400_000 * UNIT;
+
+		let changes = calculate_buy_state_changes(
+			&in_state,
+			&out_state,
+			amount,
+			Permill::zero(),
+			protocol_fee,
+			Permill::zero(),
+			Some(&slip),
+		)
+		.unwrap();
+
+		// Required hub: 2 * Q0 * amount / (2 * Q0 - amount) + 1 = 500_000_000_000_000_001.
+		// Capped inverse: floor(required * 10^6 / (10^6 - 2_500 - 250_000)).
+		assert_eq!(*changes.asset_in.delta_hub_reserve, 668_896_321_070_234_115);
+		assert!(is_funded(
+			&out_state,
+			amount,
+			Permill::zero(),
+			*changes.asset_out.delta_hub_reserve
+		));
+	}
+
+	// Inputs found by random search against the Lean model of this function.
+	#[test]
+	fn calculate_buy_state_changes_should_not_underfund_asset_out_when_prior_inflow_nears_reserve() {
+		let in_state = AssetReserveState {
+			reserve: 660_400_281_066_358_509,
+			hub_reserve: 427_508_491_980_858,
+			shares: 0,
+			protocol_shares: 0,
+		};
+		let out_state = AssetReserveState {
+			reserve: 193_874_745_322_869_048_811_769_363_937,
+			hub_reserve: 127_949_235_551_687_548,
+			shares: 0,
+			protocol_shares: 0,
+		};
+		let amount = 417_833_502_851_010_881_059_847_767;
+		let asset_fee = Permill::from_parts(10_000);
+		let slip = TradeSlipFees {
+			asset_in_hub_reserve: 427_508_491_980_858,
+			asset_in_delta: SignedBalance::Positive(427_508_491_980_857),
+			asset_out_hub_reserve: 9_023_183_798_064_148,
+			asset_out_delta: SignedBalance::zero(),
+			asset_in_max_slip_fee: Permill::from_parts(300_000),
+			asset_out_max_slip_fee: Permill::from_parts(700_000),
+		};
+
+		let changes = calculate_buy_state_changes(
+			&in_state,
+			&out_state,
+			amount,
+			asset_fee,
+			Permill::from_parts(327_522),
+			Permill::zero(),
+			Some(&slip),
+		);
+
+		assert!(changes.map_or(true, |c| is_funded(
+			&out_state,
+			amount,
+			asset_fee,
+			*c.asset_out.delta_hub_reserve
+		)));
+	}
+
+	// At an in-side cap of 100 % the capped fee can take the whole trade.
+	#[test]
+	fn calculate_buy_state_changes_should_not_underfund_asset_out_when_asset_in_cap_is_full() {
+		let in_state = AssetReserveState {
+			reserve: 1_000,
+			hub_reserve: 10,
+			shares: 0,
+			protocol_shares: 0,
+		};
+		let out_state = AssetReserveState {
+			reserve: 1_000,
+			hub_reserve: 1,
+			shares: 0,
+			protocol_shares: 0,
+		};
+		let slip = TradeSlipFees {
+			asset_in_hub_reserve: 2,
+			asset_in_delta: SignedBalance::Positive(1),
+			asset_out_hub_reserve: 0,
+			asset_out_delta: SignedBalance::zero(),
+			asset_in_max_slip_fee: Permill::from_percent(100),
+			asset_out_max_slip_fee: Permill::zero(),
+		};
+
+		let changes = calculate_buy_state_changes(
+			&in_state,
+			&out_state,
+			1,
+			Permill::zero(),
+			Permill::zero(),
+			Permill::zero(),
+			Some(&slip),
+		);
+
+		assert!(changes.map_or(true, |c| is_funded(
+			&out_state,
+			1,
+			Permill::zero(),
+			*c.asset_out.delta_hub_reserve
+		)));
+	}
 }
