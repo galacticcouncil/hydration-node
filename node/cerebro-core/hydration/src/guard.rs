@@ -224,6 +224,11 @@ pub fn with_state(
 		}
 	}
 	c.flows.deltas = deltas;
+	// An approved spend is owed like a reward: paying it is no gain to anyone.
+	for (who, amount) in &delta.spends {
+		let owed = c.flows.rewards.entry((*who, NATIVE_ASSET)).or_default();
+		*owed = owed.saturating_add(*amount);
+	}
 	c.delta = Some(delta);
 	c.flows.touched_pool |= touched_pools(&c, protocol) != TouchedPools::default();
 	c
@@ -1880,6 +1885,42 @@ mod tests {
 		let j = judge_paid(&c, &Prices::empty());
 
 		assert_eq!(j.outflow, None);
+	}
+
+	const SPEND: u128 = 2_000_000_000_000_000_000; // 2,000,000 HDX, $20,000 at $0.01
+	const HDX_CENT: [(AssetId, u128, u32); 1] = [(NATIVE_ASSET, 1_000_000, 12)];
+
+	/// The treasury pays the signer `paid` HDX in the extrinsic that pays out a `SPEND` spend.
+	fn spend_payout(paid: u128) -> Candidate {
+		let delta = StateDelta {
+			balances: moved(NATIVE_ASSET, treasury(), SIGNER, paid).into(),
+			spends: [(SIGNER, SPEND)].into(),
+			..Default::default()
+		};
+		let events = vec![transfer(NATIVE_ASSET, treasury(), SIGNER, paid), fee_paid()];
+		let c = candidate_of(events, 3, &protocol(), &HashMap::new(), None, false);
+		with_state(c, delta, &protocol(), &HashMap::new())
+	}
+
+	#[test]
+	fn judge_should_report_no_outflow_when_treasury_pays_an_approved_spend() {
+		let j = judge_paid(&spend_payout(SPEND), &Prices::of(&HDX_CENT));
+
+		assert_eq!(j.outflow, None);
+	}
+
+	#[test]
+	fn judge_should_report_the_excess_as_outflow_when_treasury_pays_more_than_the_spend() {
+		let j = judge_paid(&spend_payout(SPEND + SPEND / 4), &Prices::of(&HDX_CENT));
+
+		assert_eq!(
+			j.outflow,
+			Some(Outflow {
+				gain: Usd6(5_000_000_000),
+				stake: Usd6::ZERO,
+				to: Some(SIGNER),
+			})
+		);
 	}
 
 	#[test]

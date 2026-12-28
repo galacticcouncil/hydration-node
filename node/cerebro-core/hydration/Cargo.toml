@@ -21,6 +21,7 @@ pallet-xyk-liquidity-mining = { workspace = true, features = ["std"] }
 pallet-route-executor = { workspace = true, features = ["std"] }
 pallet-currencies = { workspace = true, features = ["std"] }
 pallet-staking = { workspace = true, features = ["std"] }
+pallet-referrals = { workspace = true, features = ["std"] }
 pallet-gigahdx = { workspace = true, features = ["std"] }
 pallet-gigahdx-rewards = { workspace = true, features = ["std"] }
 pallet-otc = { workspace = true, features = ["std"] }
@@ -51,6 +52,9 @@ serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
 log = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+pallet-treasury = { workspace = true, features = ["std"] }
 
 [features]
 # Live JSON-RPC (the monitor). Without it `RemoteApi` only replays recorded fixtures.

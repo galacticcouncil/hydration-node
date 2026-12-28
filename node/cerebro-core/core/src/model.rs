@@ -69,6 +69,8 @@ pub struct StateDelta {
 	pub evm_slots: BTreeMap<(EvmAddress, EvmWord), (EvmWord, EvmWord)>,
 	/// The extrinsic queued a message for another chain.
 	pub xcm_out: bool,
+	/// Approved treasury spends the extrinsic paid: beneficiary → native amount.
+	pub spends: BTreeMap<AccountId, Balance>,
 	/// Writes outside the decode table, counted per `Pallet.Item`.
 	pub other: BTreeMap<String, u32>,
 	/// Writes to a decoded item whose value didn't decode.

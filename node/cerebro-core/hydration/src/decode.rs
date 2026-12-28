@@ -175,6 +175,21 @@ fn chain_events(ev: &RuntimeEvent) -> Vec<ChainEvent> {
 			ChainEvent::Notable(Notable::Reward { venue: "staking" }),
 		];
 	}
+	if let RuntimeEvent::Referrals(pallet_referrals::Event::Claimed {
+		who,
+		referrer_rewards,
+		trade_rewards,
+	}) = ev
+	{
+		return vec![
+			ChainEvent::RewardClaimed {
+				who: acc(who),
+				asset: NATIVE_ASSET,
+				amount: referrer_rewards.saturating_add(*trade_rewards),
+			},
+			ChainEvent::Notable(Notable::Reward { venue: "referrals" }),
+		];
+	}
 	if let RuntimeEvent::OmnipoolLiquidityMining(pallet_omnipool_liquidity_mining::Event::RewardClaimed {
 		who,
 		claimed,
@@ -726,6 +741,28 @@ mod tests {
 					amount: 1_000,
 				},
 				ChainEvent::Notable(Notable::Reward { venue: "gigahdx-yield" }),
+			]
+		);
+	}
+
+	#[test]
+	fn chain_events_should_emit_reward_claimed_when_referral_rewards_are_claimed() {
+		let who = AccountId::from([7u8; 32]);
+		let ev = RuntimeEvent::Referrals(pallet_referrals::Event::Claimed {
+			who: who.clone(),
+			referrer_rewards: 1_000,
+			trade_rewards: 200,
+		});
+
+		assert_eq!(
+			chain_events(&ev),
+			vec![
+				ChainEvent::RewardClaimed {
+					who: acc(&who),
+					asset: NATIVE_ASSET,
+					amount: 1_200,
+				},
+				ChainEvent::Notable(Notable::Reward { venue: "referrals" }),
 			]
 		);
 	}

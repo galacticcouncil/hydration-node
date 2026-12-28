@@ -40,7 +40,7 @@ fn items() -> &'static HashMap<[u8; 32], String> {
 	})
 }
 
-const DECODED: [&str; 13] = [
+const DECODED: [&str; 14] = [
 	"System.Account",
 	"Tokens.Accounts",
 	"Tokens.TotalIssuance",
@@ -54,6 +54,7 @@ const DECODED: [&str; 13] = [
 	"HSM.Collaterals",
 	"HSM.HollarAmountReceived",
 	"EVM.AccountStorages",
+	"Treasury.Spends",
 ];
 
 /// Whether [`decode`] reads anything from `key`; the node resolves only these keys.
@@ -117,6 +118,20 @@ fn balance_value(raw: &[u8]) -> Option<Balance> {
 	Balance::decode(&mut &raw[..]).ok()
 }
 
+/// Beneficiary and amount of a treasury spend this write pays: its status goes to attempted, which
+/// the pallet sets only after the transfer.
+fn spend_paid(c: &Change) -> Option<Option<(AccountId, Balance)>> {
+	// `SpendStatus` with this runtime's unit asset kind and payment id; its fields are private.
+	type Spend = (Balance, AccountId, u32, u32, u8);
+	const ATTEMPTED: u8 = 1;
+	let read = |raw: &Vec<u8>| Spend::decode(&mut &raw[..]).ok();
+	let (Some(pre), Some(post)) = (&c.pre, &c.post) else {
+		return Some(None);
+	};
+	let (pre, post) = (read(pre)?, read(post)?);
+	Some((pre.4 != ATTEMPTED && post.4 == ATTEMPTED).then_some((post.1, post.0)))
+}
+
 /// Queues a message leaves the chain through. Matched by prefix: `ParachainSystem` publishes no
 /// storage info, so its items have no name here.
 pub fn outbound_queue(key: &[u8]) -> bool {
@@ -173,6 +188,12 @@ pub fn decode(changes: &[Change]) -> StateDelta {
 				.zip(both(c, [0u8; 32], |raw| raw.try_into().ok()))
 				.map(|(slot, values)| d.evm_slots.insert(slot, values))
 				.map(drop),
+			"Treasury.Spends" => spend_paid(c).map(|paid| {
+				if let Some((who, amount)) = paid {
+					let total = d.spends.entry(who).or_default();
+					*total = total.saturating_add(amount);
+				}
+			}),
 
 			_ => {
 				*d.other.entry(name.clone()).or_default() += 1;
@@ -256,6 +277,58 @@ mod tests {
 		};
 
 		assert_eq!(decode(&[c]).issuance, BTreeMap::from([(102, (1_000, 1_500))]));
+	}
+
+	const SPEND: Balance = 2_000_000;
+	const PENDING: u8 = 0;
+	const ATTEMPTED: u8 = 1;
+
+	fn spend(status: u8) -> Vec<u8> {
+		(SPEND, WHO, 100u32, 200u32, status).encode()
+	}
+
+	fn spend_write(pre: Option<u8>, post: Option<u8>) -> Change {
+		Change {
+			key: pallet_treasury::Spends::<Runtime>::hashed_key_for(7),
+			pre: pre.map(spend),
+			post: post.map(spend),
+		}
+	}
+
+	#[test]
+	fn decode_should_report_spend_when_treasury_pays_a_pending_spend() {
+		let c = spend_write(Some(PENDING), Some(ATTEMPTED));
+
+		assert_eq!(decode(&[c]).spends, BTreeMap::from([(WHO, SPEND)]));
+	}
+
+	// Guard: holds before and after paid spends are read.
+	#[test]
+	fn decode_should_report_no_spend_when_spend_is_only_approved() {
+		let c = spend_write(None, Some(PENDING));
+
+		assert_eq!(decode(&[c]).spends, BTreeMap::new());
+	}
+
+	// Guard: holds before and after paid spends are read.
+	#[test]
+	fn decode_should_report_no_spend_when_paid_spend_is_removed() {
+		let c = spend_write(Some(ATTEMPTED), None);
+
+		assert_eq!(decode(&[c]).spends, BTreeMap::new());
+	}
+
+	// Guard: the bytes these tests write are the treasury pallet's own record.
+	#[test]
+	fn treasury_should_read_back_the_same_bytes_when_storage_holds_a_test_spend() {
+		let bytes = spend(ATTEMPTED);
+
+		let read = sp_io::TestExternalities::default().execute_with(|| {
+			sp_io::storage::set(&pallet_treasury::Spends::<Runtime>::hashed_key_for(7), &bytes);
+			pallet_treasury::Spends::<Runtime>::get(7).map(|s| s.encode())
+		});
+
+		assert_eq!(read, Some(bytes));
 	}
 
 	#[test]
