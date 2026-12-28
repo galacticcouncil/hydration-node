@@ -678,5 +678,34 @@ mod slip_fee_level {
 				prop_assert!(*raised.asset_in.delta_reserve + INVERSE_TOLERANCE >= *full.asset_in.delta_reserve);
 			}
 		}
+
+		// Prior in-side inflow up to 2.5 times the level-scaled reserve, and a buy whose required hub
+		// is up to 1.6 times that inflow, so the trade can cancel the inflow and go beyond it.
+		#[test]
+		fn calculate_buy_state_changes_should_fund_asset_out_when_prior_inflow_is_arbitrary(
+			in_state in asset_state(),
+			out_state in asset_state(),
+			asset_fee in fee(),
+			protocol_fee in (0..=600_000u32).prop_map(Permill::from_parts),
+			cap in cap(),
+			level_in in raised_level(),
+			inflow_ppm in 0..2_500_000u128,
+			target_ppm in 1..1_600_000u128,
+		) {
+			let mut slip = trade_slip(&in_state, level_in, &out_state, 0, cap);
+			let inflow = slip.asset_in_hub_reserve / 1_000_000 * inflow_ppm;
+			slip.asset_in_delta = SignedBalance::Positive(inflow);
+			let target = (inflow / 1_000_000 * target_ppm).max(1);
+			let amount = (U256::from(out_state.reserve) * U256::from(target) / U256::from(out_state.hub_reserve + target)).as_u128().max(1);
+
+			if let Some(changes) = calculate_buy_state_changes(&in_state, &out_state, amount, asset_fee, protocol_fee, Permill::zero(), Some(&slip)) {
+				let reserve_no_fee = (Permill::from_percent(100) - asset_fee).mul_floor(out_state.reserve);
+				let credited = *changes.asset_out.delta_hub_reserve;
+				prop_assert!(
+					U256::from(credited) * U256::from(reserve_no_fee - amount) > U256::from(out_state.hub_reserve) * U256::from(amount),
+					"credited {} does not cover {} out", credited, amount
+				);
+			}
+		}
 	}
 }
