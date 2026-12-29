@@ -1131,3 +1131,60 @@ fn sell_allows_tolerance_when_part_of_fee_is_taken() {
 			assert_eq!(initial_reserve, omnipool_200_reserve + buy_amount + fee_collector);
 		});
 }
+
+#[test]
+fn sell_should_send_protocol_fee_to_consumer_when_hook_consumes_it() {
+	ExtBuilder::default()
+		.with_endowed_accounts(vec![
+			(Omnipool::protocol_account(), DAI, 1000 * ONE),
+			(Omnipool::protocol_account(), HDX, NATIVE_AMOUNT),
+			(LP2, 100, 2000 * ONE),
+			(LP3, 200, 2000 * ONE),
+			(LP1, 100, 1000 * ONE),
+		])
+		.with_registered_asset(100)
+		.with_registered_asset(200)
+		.with_asset_fee(Permill::from_percent(10))
+		.with_protocol_fee(Permill::from_percent(3))
+		.with_burn_fee(Permill::from_percent(50))
+		.with_initial_pool(FixedU128::from(1), FixedU128::from(1))
+		.with_token(100, FixedU128::one(), LP2, 2000 * ONE)
+		.with_token(200, FixedU128::one(), LP3, 2000 * ONE)
+		.build()
+		.execute_with(|| {
+			PROTOCOL_FEE_CONSUMED.with(|v| *v.borrow_mut() = true);
+			let hdx_before = Omnipool::load_asset_state(HDX).unwrap();
+
+			assert_ok!(Omnipool::sell(RuntimeOrigin::signed(LP1), 100, 200, 50 * ONE, 10 * ONE));
+
+			let burned = 731707317073;
+			let consumed = 731707317073;
+			assert_eq!(Tokens::free_balance(LRNA, &PROTOCOL_FEE_COLLECTOR), consumed);
+			assert_eq!(Omnipool::load_asset_state(HDX).unwrap(), hdx_before);
+			assert_eq!(Omnipool::load_asset_state(100).unwrap().hub_reserve, 1951219512195122);
+			assert_eq!(Omnipool::load_asset_state(200).unwrap().hub_reserve, 2052160725758477);
+
+			let hub_reserves: Balance = [HDX, DAI, 100, 200]
+				.into_iter()
+				.map(|asset| Omnipool::load_asset_state(asset).unwrap().hub_reserve)
+				.sum();
+			assert_eq!(Tokens::free_balance(LRNA, &Omnipool::protocol_account()), hub_reserves);
+
+			let hub_fees: Vec<Fee<AccountId>> = System::events()
+				.into_iter()
+				.filter_map(|record| match record.event {
+					RuntimeEvent::Broadcast(pallet_broadcast::Event::Swapped3 { fees, .. }) => Some(fees),
+					_ => None,
+				})
+				.flatten()
+				.filter(|fee| fee.asset == LRNA)
+				.collect();
+			assert_eq!(
+				hub_fees,
+				vec![
+					Fee::new(LRNA, burned, Destination::Burned),
+					Fee::new(LRNA, consumed, Destination::Account(PROTOCOL_FEE_COLLECTOR)),
+				]
+			);
+		});
+}

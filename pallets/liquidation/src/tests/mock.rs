@@ -68,7 +68,89 @@ parameter_types! {
 	pub static EvmProofSize: u64 = 0;
 	pub static RecordedProofSize: Option<u64> = None;
 	pub const LiquidationGasLimit: u64 = 1_000_000;
+	pub const PokeGasLimit: u64 = 400_000;
 	pub const HollarId: u32 = 222;
+	pub static PriceSources: PriceSourceModel = PriceSourceModel::default();
+	pub static EvmCallLog: Vec<(EvmAddress, Vec<u8>)> = Vec::new();
+}
+
+/// The contracts a liquidation reads its prices through: the pool's addresses provider, the price
+/// oracle it names, each asset's source, and which sources are gated oracles or adapters over one.
+#[derive(Clone, Default)]
+pub struct PriceSourceModel {
+	pub provider: Option<EvmAddress>,
+	pub oracle: Option<EvmAddress>,
+	pub sources: Vec<(EvmAddress, EvmAddress)>,
+	/// gate → whether its `poke()` has a new round to store
+	pub gates: Vec<(EvmAddress, bool)>,
+	/// adapter → the gate it reads through `XToUsdOracle()`
+	pub adapters: Vec<(EvmAddress, EvmAddress)>,
+	/// `liquidationCall` reverts until a gate stored a new round
+	pub healthy_until_poked: bool,
+	pub new_rounds: Vec<EvmAddress>,
+}
+
+pub fn selector(signature: &str) -> Vec<u8> {
+	sp_io::hashing::keccak_256(signature.as_bytes())[..4].to_vec()
+}
+
+fn address_word(address: EvmAddress) -> Vec<u8> {
+	H256::from(address).as_bytes().to_vec()
+}
+
+fn evm_result(contract: EvmAddress, exit_reason: ExitReason, value: Vec<u8>) -> CallResult {
+	CallResult {
+		exit_reason,
+		value,
+		contract,
+		gas_used: EvmGasUsed::get().into(),
+		gas_limit: U256::zero(),
+	}
+}
+
+/// Answers a call to the modelled price contracts, `None` for any other call.
+fn price_source_call(contract: EvmAddress, data: &[u8]) -> Option<CallResult> {
+	let model = PriceSources::get();
+	let returned = |value: Vec<u8>| Some(evm_result(contract, ExitReason::Succeed(ExitSucceed::Returned), value));
+	let reverted = || {
+		Some(evm_result(
+			contract,
+			ExitReason::Revert(evm::ExitRevert::Reverted),
+			vec![],
+		))
+	};
+	let (head, args) = data.split_at(data.len().min(4));
+
+	if head == selector("ADDRESSES_PROVIDER()").as_slice() {
+		model
+			.provider
+			.map_or_else(reverted, |provider| returned(address_word(provider)))
+	} else if head == selector("getPriceOracle()").as_slice() && model.provider == Some(contract) {
+		model
+			.oracle
+			.map_or_else(reverted, |oracle| returned(address_word(oracle)))
+	} else if head == selector("getSourceOfAsset(address)").as_slice() && model.oracle == Some(contract) {
+		let asset = EvmAddress::from(H256::from_slice(args.get(..32)?));
+		match model.sources.iter().find(|(a, _)| *a == asset) {
+			Some((_, source)) => returned(address_word(*source)),
+			None => reverted(),
+		}
+	} else if head == selector("poke()").as_slice() {
+		match model.gates.iter().find(|(gate, _)| *gate == contract) {
+			Some((_, true)) => {
+				PriceSources::mutate(|m| m.new_rounds.push(contract));
+				returned(H256::from_low_u64_be(418_895_000).as_bytes().to_vec())
+			}
+			_ => reverted(),
+		}
+	} else if head == selector("XToUsdOracle()").as_slice() {
+		match model.adapters.iter().find(|(adapter, _)| *adapter == contract) {
+			Some((_, gate)) => returned(address_word(*gate)),
+			None => reverted(),
+		}
+	} else {
+		None
+	}
 }
 
 parameter_type_with_key! {
@@ -102,9 +184,18 @@ pub struct EvmMock;
 impl EVM<CallResult> for EvmMock {
 	fn call(context: CallContext, data: Vec<u8>, _value: U256, _gas: u64) -> CallResult {
 		RecordedProofSize::mutate(|recorded| *recorded = recorded.map(|size| size + EvmProofSize::get()));
+		EvmCallLog::mutate(|log| log.push((context.contract, data.clone())));
+		if let Some(result) = price_source_call(context.contract, &data) {
+			return result;
+		}
 		let maybe_data = decode_liquidation_call_data(data);
 		match maybe_data {
 			Some(data) => {
+				let model = PriceSources::get();
+				if model.healthy_until_poked && model.new_rounds.is_empty() {
+					return evm_result(context.contract, ExitReason::Revert(evm::ExitRevert::Reverted), vec![]);
+				}
+
 				let collateral_asset = HydraErc20Mapping::decode_evm_address(data.0);
 				let debt_asset = HydraErc20Mapping::decode_evm_address(data.1);
 
@@ -235,6 +326,7 @@ impl Config for Test {
 	type Erc20Mapping = HydraErc20Mapping;
 	type GasWeightMapping = DummyGasWeightMapping;
 	type GasLimit = LiquidationGasLimit;
+	type PokeGasLimit = PokeGasLimit;
 	type ProfitReceiver = TreasuryAccount;
 	type RouterWeightInfo = ();
 	type WeightInfo = ();
