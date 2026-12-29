@@ -210,6 +210,24 @@ impl AssetDepositLimiter<AccountId, AssetId, Balance> for DepositCircuitBreaker 
 			ed
 		}
 	}
+
+	fn release_bookkeeping_weight(asset: AssetId) -> Weight {
+		if <AssetRegistry as hydradx_traits::BoundErc20>::contract_address(asset).is_some() {
+			// Burning the receipt and closing its account: `AssetLocations` (r), `TotalIssuance` (r/w),
+			// `System::Account` (r/w) and `AccountCurrencyMap` (r/w).
+			<Runtime as frame_system::Config>::DbWeight::get().reads_writes(4, 3)
+		} else {
+			Weight::zero()
+		}
+	}
+
+	fn max_release_call_weight(asset: AssetId) -> Weight {
+		if <AssetRegistry as hydradx_traits::BoundErc20>::contract_address(asset).is_some() {
+			BoundErc20TransferMaxWeight::get()
+		} else {
+			Weight::zero()
+		}
+	}
 }
 
 pub struct BannedAssetCheck;
