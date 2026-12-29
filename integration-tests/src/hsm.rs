@@ -2341,7 +2341,7 @@ fn hollar_liquidation_should_charge_gas_of_both_evm_calls_when_above_health_fact
 
 		// Assert
 		let refunded = declared.saturating_sub(failure.post_info.actual_weight.expect("actual weight is reported"));
-		std::assert_eq!(refunded, frame_support::weights::Weight::from_parts(193_353_568_000, 0));
+		std::assert_eq!(refunded, frame_support::weights::Weight::from_parts(203_789_718_000, 0));
 	});
 }
 

@@ -1704,3 +1704,167 @@ fn withdraw_succeeds_for_asset_in_overrides_but_not_in_accepted_currencies() {
 		);
 	});
 }
+
+const LIMIT: Balance = 1_000_000 * UNITS;
+
+fn set_hdx_external() {
+	assert_ok!(CircuitBreaker::set_asset_category(
+		hydradx_runtime::RuntimeOrigin::root(),
+		HDX,
+		Some(GlobalAssetCategory::External)
+	));
+}
+
+fn open_xcm_egress_buffer(withdrawn: Balance) {
+	pallet_circuit_breaker::XcmEgressBuffer::<hydradx_runtime::Runtime>::put((withdrawn, 0));
+}
+
+fn xcm_egress_buffer() -> Option<(Balance, Balance)> {
+	pallet_circuit_breaker::XcmEgressBuffer::<hydradx_runtime::Runtime>::get()
+}
+
+fn add_egress_sink() -> AccountId {
+	let sink: AccountId = [99u8; 32].into();
+	assert_ok!(CircuitBreaker::add_egress_accounts(
+		hydradx_runtime::RuntimeOrigin::root(),
+		vec![sink.clone()]
+	));
+	sink
+}
+
+#[test]
+fn buffered_withdraw_should_fail_when_buffered_plus_amount_exceeds_withdraw_limit() {
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		init_global_withdraw_limit_params();
+		set_hdx_external();
+		// Mirrors a withdraw reached from inside an inbound message, e.g. an `ExchangeAsset` burn.
+		open_xcm_egress_buffer(LIMIT - 50 * UNITS);
+		let balance_before = Currencies::free_balance(HDX, &ALICE.into());
+
+		let result = frame_support::storage::with_storage_layer(|| {
+			Currencies::withdraw(
+				HDX,
+				&ALICE.into(),
+				100 * UNITS,
+				frame_support::traits::ExistenceRequirement::AllowDeath,
+			)
+		});
+
+		assert_eq!(
+			result,
+			Err(pallet_circuit_breaker::Error::<hydradx_runtime::Runtime>::GlobalWithdrawLimitExceeded.into())
+		);
+		assert_eq!(Currencies::free_balance(HDX, &ALICE.into()), balance_before);
+		assert_eq!(xcm_egress_buffer(), Some((LIMIT - 50 * UNITS, 0)));
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator().0, 0);
+	});
+}
+
+#[test]
+fn buffered_withdraw_should_add_to_buffer_when_under_withdraw_limit() {
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		init_global_withdraw_limit_params();
+		set_hdx_external();
+		open_xcm_egress_buffer(0);
+
+		assert_ok!(Currencies::withdraw(
+			HDX,
+			&ALICE.into(),
+			100 * UNITS,
+			frame_support::traits::ExistenceRequirement::AllowDeath
+		));
+
+		assert_eq!(xcm_egress_buffer(), Some((100 * UNITS, 0)));
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator().0, 0);
+	});
+}
+
+#[test]
+fn transfer_to_egress_should_fail_when_buffered_withdraw_plus_transfer_exceeds_withdraw_limit() {
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		init_global_withdraw_limit_params();
+		set_hdx_external();
+		let sink = add_egress_sink();
+		open_xcm_egress_buffer(LIMIT - 50 * UNITS);
+
+		let result = frame_support::storage::with_storage_layer(|| {
+			Currencies::transfer(
+				hydradx_runtime::RuntimeOrigin::signed(ALICE.into()),
+				sink.clone(),
+				HDX,
+				100 * UNITS,
+			)
+		});
+
+		assert_eq!(
+			result,
+			Err(pallet_circuit_breaker::Error::<hydradx_runtime::Runtime>::GlobalWithdrawLimitExceeded.into())
+		);
+		assert_eq!(Currencies::free_balance(HDX, &sink), 0);
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator().0, 0);
+	});
+}
+
+#[test]
+fn transfer_to_egress_should_add_to_buffer_when_xcm_message_is_processed() {
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		init_global_withdraw_limit_params();
+		set_hdx_external();
+		let sink = add_egress_sink();
+		open_xcm_egress_buffer(0);
+
+		assert_ok!(Currencies::transfer(
+			hydradx_runtime::RuntimeOrigin::signed(ALICE.into()),
+			sink,
+			HDX,
+			100 * UNITS,
+		));
+
+		assert_eq!(xcm_egress_buffer(), Some((100 * UNITS, 0)));
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator().0, 0);
+	});
+}
+
+/// Stands in for the XCM executor: leaves an over-limit net egress in the buffer, as if the limit
+/// state had changed after the hooks admitted each withdraw.
+struct OverLimitEgressProcessor;
+impl frame_support::traits::ProcessMessage for OverLimitEgressProcessor {
+	type Origin = cumulus_primitives_core::AggregateMessageOrigin;
+
+	fn process_message(
+		_message: &[u8],
+		_origin: Self::Origin,
+		_meter: &mut frame_support::weights::WeightMeter,
+		_id: &mut [u8; 32],
+	) -> Result<bool, frame_support::traits::ProcessMessageError> {
+		open_xcm_egress_buffer(2 * LIMIT);
+		Ok(true)
+	}
+}
+
+#[test]
+fn settlement_should_record_egress_when_net_egress_exceeds_withdraw_limit() {
+	use frame_support::traits::ProcessMessage;
+
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		init_global_withdraw_limit_params();
+
+		assert_ok!(hydradx_runtime::ProcessXcmWithBreaker::<
+			cumulus_primitives_core::AggregateMessageOrigin,
+			OverLimitEgressProcessor,
+		>::process_message(
+			&[],
+			cumulus_primitives_core::AggregateMessageOrigin::Parent,
+			&mut frame_support::weights::WeightMeter::new(),
+			&mut [0u8; 32],
+		));
+
+		assert_eq!(CircuitBreaker::withdraw_limit_accumulator().0, 2 * LIMIT);
+		assert_eq!(xcm_egress_buffer(), None);
+	});
+}

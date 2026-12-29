@@ -37,13 +37,15 @@ runtime_benchmarks! {
 	{ Runtime, pallet_currencies }
 
 	// `transfer` non-native currency
+	// substrate side only: the contract call of a bound asset is metered on top of this
 	transfer_non_native_currency {
 		let amount: Balance = 1_000 * BSX;
 		let from: AccountId = whitelisted_caller();
-		let contract_address = deploy_token_contract(from.clone());
-		let asset_id = bind_erc20(contract_address);
+		let asset_id = register_external_asset(b"EXT".to_vec()).map_err(|_| BenchmarkError::Stop("Failed to register asset"))?;
+		set_balance(asset_id, &from, 1_000_000 * BSX);
 
 		let to: AccountId = account("to", 0, SEED);
+		worst_case_egress(asset_id, &to)?;
 		let to_lookup = lookup_of_account(to.clone());
 	}: transfer(RawOrigin::Signed(from), to_lookup, asset_id, amount)
 	verify {

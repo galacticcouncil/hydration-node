@@ -1,4 +1,5 @@
 mod amplification;
+mod convergence;
 mod invariants;
 mod multi_assets;
 mod prices;

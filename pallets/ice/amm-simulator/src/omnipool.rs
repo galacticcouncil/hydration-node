@@ -51,6 +51,9 @@ pub trait DataProvider {
 	fn slip_fee() -> Option<SlipFeeConfig>;
 
 	fn slip_fee_levels() -> impl Iterator<Item = (AssetId, SlipFeeLevels)>;
+
+	/// Whether the protocol fee leaves the pool instead of going to HDX's hub reserve.
+	fn protocol_fee_consumed() -> bool;
 }
 
 /// Snapshot of Omnipool state for simulation purposes.
@@ -90,6 +93,10 @@ pub struct OmnipoolSnapshot {
 	/// liquidation sale does on-chain. Set by the node, not shipped.
 	#[codec(skip)]
 	pub base_fees: Option<BTreeMap<AssetId, (Permill, Permill)>>,
+	/// Set while a protocol fee receiver is configured: the fee then leaves the pool and HDX's hub
+	/// reserve does not grow. Filled by `snapshot()` in-process and by the node after decoding.
+	#[codec(skip)]
+	pub protocol_fee_consumed: bool,
 }
 
 impl OmnipoolSnapshot {
@@ -120,8 +127,11 @@ impl OmnipoolSnapshot {
 	}
 
 	/// `pallet_omnipool::process_protocol_fee`: the unburned protocol fee, slip fee
-	/// included, is added to HDX's hub reserve after every trade.
+	/// included, is added to HDX's hub reserve after every trade, unless a receiver consumes it.
 	fn with_protocol_fee(mut self, fee: &TradeFee<Balance>) -> Self {
+		if self.protocol_fee_consumed {
+			return self;
+		}
 		if let Some(hdx) = self.assets.get_mut(&CORE_ASSET_ID) {
 			hdx.hub_reserve = hdx
 				.hub_reserve
@@ -221,6 +231,15 @@ impl OmnipoolSnapshot {
 			.collect();
 	}
 
+	/// Fills `protocol_fee_consumed` from raw `Parameters::FeeReceiver` storage.
+	pub fn fill_protocol_fee_consumed<T: pallet_parameters::Config>(
+		&mut self,
+		storage: impl Fn(&[u8]) -> Option<Vec<u8>>,
+	) {
+		let key = pallet_parameters::FeeReceiver::<T>::hashed_key_for(pallet_parameters::FeeStream::OmnipoolProtocol);
+		self.protocol_fee_consumed = storage(&key).is_some();
+	}
+
 	pub fn get_updated_fee_delta(
 		&self,
 		asset_in: AssetId,
@@ -276,6 +295,7 @@ impl<DP: DataProvider> AmmSimulator for Simulator<DP> {
 			hub_sells_disabled: false,
 			slip_fee_levels: DP::slip_fee_levels().collect(),
 			base_fees: None,
+			protocol_fee_consumed: DP::protocol_fee_consumed(),
 		}
 	}
 

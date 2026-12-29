@@ -2,10 +2,8 @@
 use crate::polkadot_test_net::*;
 
 use frame_support::assert_ok;
-use sp_runtime::codec::Encode;
 
 use crate::assert_operation_stack;
-use frame_support::dispatch::GetDispatchInfo;
 use orml_traits::MultiCurrency;
 use pallet_broadcast::types::ExecutionType;
 use polkadot_xcm::v5::prelude::*;
@@ -14,6 +12,55 @@ use xcm_builder::DescribeFamily;
 use xcm_builder::HashedDescription;
 use xcm_emulator::ConvertLocation;
 use xcm_emulator::TestExt;
+
+fn dai_location() -> Location {
+	Location::new(
+		1,
+		[
+			cumulus_primitives_core::Junction::Parachain(ASSET_HUB_PARA_ID),
+			cumulus_primitives_core::Junction::GeneralIndex(DAI.into()),
+		],
+	)
+}
+
+fn register_dai_location() {
+	assert_ok!(hydradx_runtime::AssetRegistry::set_location(
+		DAI,
+		hydradx_runtime::AssetLocation(dai_location())
+	));
+}
+
+/// Swaps HDX for DAI on Hydra from the origin's account and deposits everything back to `beneficiary`.
+fn exchange_hdx_for_dai_message(beneficiary: AccountId) -> Xcm<()> {
+	let hdx_loc = Location::new(
+		1,
+		[
+			cumulus_primitives_core::Junction::Parachain(HYDRA_PARA_ID),
+			cumulus_primitives_core::Junction::GeneralIndex(0),
+		],
+	);
+	Xcm(vec![
+		WithdrawAsset((hdx_loc.clone(), 900 * UNITS).into()),
+		BuyExecution {
+			fees: (hdx_loc.clone(), 800 * UNITS).into(),
+			weight_limit: Unlimited,
+		},
+		ExchangeAsset {
+			give: Definite((hdx_loc, UNITS).into()),
+			want: (dai_location(), 1u128).into(),
+			maximal: true,
+		},
+		RefundSurplus,
+		DepositAsset {
+			assets: All.into(),
+			beneficiary: cumulus_primitives_core::Junction::AccountId32 {
+				id: beneficiary.into(),
+				network: None,
+			}
+			.into(),
+		},
+	])
+}
 
 #[test]
 fn global_account_derivation_should_work_when_with_other_chain_remote_account() {
@@ -44,6 +91,7 @@ fn global_account_derivation_should_work_when_with_other_chain_remote_account() 
 	Hydra::execute_with(|| {
 		init_omnipool();
 		clear_ema_oracle_accumulator_for_xcm_tests();
+		register_dai_location();
 
 		assert_ok!(hydradx_runtime::Balances::transfer_allow_death(
 			hydradx_runtime::RuntimeOrigin::signed(ALICE.into()),
@@ -59,52 +107,7 @@ fn global_account_derivation_should_work_when_with_other_chain_remote_account() 
 
 	// Act
 	Acala::execute_with(|| {
-		let omni_sell =
-			hydradx_runtime::RuntimeCall::Omnipool(pallet_omnipool::Call::<hydradx_runtime::Runtime>::sell {
-				asset_in: HDX,
-				asset_out: DAI,
-				amount: UNITS,
-				min_buy_amount: 0,
-			});
-
-		let hdx_loc = Location::new(
-			1,
-			[
-				cumulus_primitives_core::Junction::Parachain(HYDRA_PARA_ID),
-				cumulus_primitives_core::Junction::GeneralIndex(0),
-			],
-		);
-		let asset_to_withdraw: Asset = Asset {
-			id: cumulus_primitives_core::AssetId(hdx_loc.clone()),
-			fun: Fungible(900 * UNITS),
-		};
-		let asset_for_buy_execution: Asset = Asset {
-			id: cumulus_primitives_core::AssetId(hdx_loc),
-			fun: Fungible(800 * UNITS),
-		};
-
-		let message = Xcm(vec![
-			WithdrawAsset(asset_to_withdraw.into()),
-			BuyExecution {
-				fees: asset_for_buy_execution,
-				weight_limit: Unlimited,
-			},
-			Transact {
-				fallback_max_weight: Some(omni_sell.get_dispatch_info().call_weight),
-				origin_kind: OriginKind::SovereignAccount,
-				call: omni_sell.encode().into(),
-			},
-			ExpectTransactStatus(MaybeErrorCode::Success),
-			RefundSurplus,
-			DepositAsset {
-				assets: All.into(),
-				beneficiary: cumulus_primitives_core::Junction::AccountId32 {
-					id: acala_account_id_at_hydra.clone().into(),
-					network: None,
-				}
-				.into(),
-			},
-		]);
+		let message = exchange_hdx_for_dai_message(acala_account_id_at_hydra.clone());
 
 		let dest_hydradx = Location::new(1, [cumulus_primitives_core::Junction::Parachain(HYDRA_PARA_ID)]);
 
@@ -123,17 +126,33 @@ fn global_account_derivation_should_work_when_with_other_chain_remote_account() 
 		let dai_balance = hydradx_runtime::Currencies::free_balance(DAI, &account);
 		assert!(
 			dai_balance > 0,
-			"Omnipool sell swap failed as the user did not receive any DAI"
+			"ExchangeAsset failed as the user did not receive any DAI"
 		);
 
 		let last_swapped_events: Vec<pallet_broadcast::Event<hydradx_runtime::Runtime>> = get_last_swapped_events();
 		let last_two_swapped_events = &last_swapped_events[last_swapped_events.len() - 2..];
 
 		let event1 = &last_two_swapped_events[0];
-		assert_operation_stack!(event1, [ExecutionType::Xcm(_, 0), ExecutionType::Omnipool(1)]);
+		assert_operation_stack!(
+			event1,
+			[
+				ExecutionType::Xcm(_, 0),
+				ExecutionType::XcmExchange(1),
+				ExecutionType::Router(2),
+				ExecutionType::Omnipool(3)
+			]
+		);
 
 		let event2 = &last_two_swapped_events[0];
-		assert_operation_stack!(event2, [ExecutionType::Xcm(_, 0), ExecutionType::Omnipool(1)]);
+		assert_operation_stack!(
+			event2,
+			[
+				ExecutionType::Xcm(_, 0),
+				ExecutionType::XcmExchange(1),
+				ExecutionType::Router(2),
+				ExecutionType::Omnipool(3)
+			]
+		);
 	});
 }
 
@@ -166,6 +185,7 @@ fn xcm_call_should_populate_unified_event_call_context() {
 	Hydra::execute_with(|| {
 		init_omnipool();
 		clear_ema_oracle_accumulator_for_xcm_tests();
+		register_dai_location();
 
 		assert_ok!(hydradx_runtime::Balances::transfer_allow_death(
 			hydradx_runtime::RuntimeOrigin::signed(ALICE.into()),
@@ -181,52 +201,7 @@ fn xcm_call_should_populate_unified_event_call_context() {
 
 	// Act
 	Acala::execute_with(|| {
-		let omni_sell =
-			hydradx_runtime::RuntimeCall::Omnipool(pallet_omnipool::Call::<hydradx_runtime::Runtime>::sell {
-				asset_in: HDX,
-				asset_out: DAI,
-				amount: UNITS,
-				min_buy_amount: 0,
-			});
-
-		let hdx_loc = Location::new(
-			1,
-			[
-				cumulus_primitives_core::Junction::Parachain(HYDRA_PARA_ID),
-				cumulus_primitives_core::Junction::GeneralIndex(0),
-			],
-		);
-		let asset_to_withdraw: Asset = Asset {
-			id: cumulus_primitives_core::AssetId(hdx_loc.clone()),
-			fun: Fungible(900 * UNITS),
-		};
-		let asset_for_buy_execution: Asset = Asset {
-			id: cumulus_primitives_core::AssetId(hdx_loc),
-			fun: Fungible(800 * UNITS),
-		};
-
-		let message = Xcm(vec![
-			WithdrawAsset(asset_to_withdraw.into()),
-			BuyExecution {
-				fees: asset_for_buy_execution,
-				weight_limit: Unlimited,
-			},
-			Transact {
-				fallback_max_weight: Some(omni_sell.get_dispatch_info().call_weight),
-				origin_kind: OriginKind::SovereignAccount,
-				call: omni_sell.encode().into(),
-			},
-			ExpectTransactStatus(MaybeErrorCode::Success),
-			RefundSurplus,
-			DepositAsset {
-				assets: All.into(),
-				beneficiary: cumulus_primitives_core::Junction::AccountId32 {
-					id: acala_account_id_at_hydra.clone().into(),
-					network: None,
-				}
-				.into(),
-			},
-		]);
+		let message = exchange_hdx_for_dai_message(acala_account_id_at_hydra.clone());
 
 		let dest_hydradx = Location::new(1, [cumulus_primitives_core::Junction::Parachain(HYDRA_PARA_ID)]);
 
@@ -245,10 +220,26 @@ fn xcm_call_should_populate_unified_event_call_context() {
 		let last_two_swapped_events = &last_swapped_events[last_swapped_events.len() - 2..];
 
 		let event1 = &last_two_swapped_events[0];
-		assert_operation_stack!(event1, [ExecutionType::Xcm(_, 0), ExecutionType::Omnipool(1)]);
+		assert_operation_stack!(
+			event1,
+			[
+				ExecutionType::Xcm(_, 0),
+				ExecutionType::XcmExchange(1),
+				ExecutionType::Router(2),
+				ExecutionType::Omnipool(3)
+			]
+		);
 
 		let event2 = &last_two_swapped_events[0];
-		assert_operation_stack!(event2, [ExecutionType::Xcm(_, 0), ExecutionType::Omnipool(1)]);
+		assert_operation_stack!(
+			event2,
+			[
+				ExecutionType::Xcm(_, 0),
+				ExecutionType::XcmExchange(1),
+				ExecutionType::Router(2),
+				ExecutionType::Omnipool(3)
+			]
+		);
 
 		let unified_event_context = pallet_broadcast::Pallet::<hydradx_runtime::Runtime>::get_context();
 		assert!(unified_event_context.is_empty());

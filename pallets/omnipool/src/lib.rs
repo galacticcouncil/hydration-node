@@ -1952,7 +1952,8 @@ impl<T: Config> Pallet<T> {
 	}
 
 	/// Process protocol fee.
-	/// Given the total `protocol_fee` and already `burned` portion of the fee, transfer the rest to HDX subpool
+	/// Given the total `protocol_fee` and already `burned` portion of the fee, offer the rest to the
+	/// `consume_protocol_fee` hook and add what it leaves to HDX subpool.
 	/// Returns information where the fee amounts were transferred/burned for fee reporting.
 	fn process_protocol_fee(
 		origin: T::RuntimeOrigin,
@@ -1978,13 +1979,30 @@ impl<T: Config> Pallet<T> {
 
 		Self::update_hub_asset_liquidity(&BalanceUpdate::Increase(remaining_protocol_fee))?;
 
-		Self::increase_hdx_subpool_hub_reserve(origin, remaining_protocol_fee)?;
+		// The hook takes its part out of the protocol account. A wrong reported amount breaks the
+		// hub supply check at the end of the trade.
+		let consumed = T::OmnipoolHooks::consume_protocol_fee(Self::protocol_account(), remaining_protocol_fee)?;
+		let consumed_amount = consumed.as_ref().map(|(amount, _)| *amount).unwrap_or_default();
+		let hdx_subpool_amount = remaining_protocol_fee
+			.checked_sub(consumed_amount)
+			.ok_or(Error::<T>::FeeOverdraft)?;
 
-		fee_report.push(Fee::new(
-			T::HubAssetId::get().into(),
-			remaining_protocol_fee,
-			Destination::Account(Self::protocol_account()),
-		));
+		Self::increase_hdx_subpool_hub_reserve(origin, hdx_subpool_amount)?;
+
+		if let Some((amount, consumer)) = consumed.filter(|(amount, _)| !amount.is_zero()) {
+			fee_report.push(Fee::new(
+				T::HubAssetId::get().into(),
+				amount,
+				Destination::Account(consumer),
+			));
+		}
+		if !hdx_subpool_amount.is_zero() {
+			fee_report.push(Fee::new(
+				T::HubAssetId::get().into(),
+				hdx_subpool_amount,
+				Destination::Account(Self::protocol_account()),
+			));
+		}
 
 		Ok(fee_report)
 	}

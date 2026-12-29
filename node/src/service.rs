@@ -77,6 +77,9 @@ type ParachainBackend = TFullBackend<Block>;
 type ParachainBlockImport =
 	TParachainBlockImport<Block, SlotBasedBlockImport<Block, Arc<ParachainClient>, ParachainClient>, ParachainBackend>;
 
+// Updating the file is not enough. The client needs to be rebuilt.
+const TX_PRIORITY_JSON: &str = include_str!("./tx_priority.json");
+
 pub struct TxDetailProvider;
 impl TransactionDetailProvider for TxDetailProvider {
 	type Block = Block;
@@ -105,7 +108,7 @@ impl TransactionDetailProvider for TxDetailProvider {
 						extrinsic: call_metadata.function_name,
 						transaction_data: Some(TransactionTypeDetail::Evm(EvmTransactionDetail {
 							call_address: maybe_call_address,
-							signer: signer,
+							signer,
 						})),
 					})
 				} else {
@@ -187,7 +190,7 @@ pub fn new_partial(
 	let tx_priority_json = if no_tx_priority_override {
 		None
 	} else {
-		Some(include_str!("./tx_priority.json"))
+		Some(TX_PRIORITY_JSON)
 	};
 
 	let (client, backend, keystore_container, task_manager) =
@@ -416,6 +419,14 @@ async fn start_node_impl(
 			let cache_path = liquidation_worker_config.resolve_borrower_cache_path(&base_path_for_pepl);
 			let mut worker_cfg: pepl_worker::LiquidationTaskConfig = liquidation_worker_config.into();
 			worker_cfg.borrower_cache_path = cache_path;
+			let (dia_contracts, dia_senders): (Vec<_>, Vec<_>) =
+				pepl_worker::dia_updates_from_priority_json(TX_PRIORITY_JSON)
+					.into_iter()
+					.unzip();
+			worker_cfg.oracle_update_senders = dia_senders;
+			if worker_cfg.oracle_update_call.is_empty() {
+				worker_cfg.oracle_update_call = dia_contracts;
+			}
 
 			let task = LiquidationTask::new(RuntimeClient::new(client.clone()), transaction_pool.clone(), worker_cfg);
 			pepl_status = Some(task.status.clone());
@@ -428,14 +439,25 @@ async fn start_node_impl(
 		}
 	}
 
-	// The guard only matters where blocks are authored.
-	let cerebro_guard = (validator && cerebro_guard_config.mode != cerebro_guard::GuardMode::Off).then(|| {
-		Arc::new(cerebro_guard::Shared::new(
-			cerebro_guard_config,
-			Some(&base_path_for_pepl),
-			prometheus_registry.as_ref(),
-		))
-	});
+	// The guard only matters where blocks are authored; anywhere else it can only watch.
+	let monitor = !validator && cerebro_guard_config.monitor;
+	let cerebro_guard_config = cerebro_guard::GuardConfig {
+		monitor,
+		mode: if monitor {
+			cerebro_guard::GuardMode::Shadow
+		} else {
+			cerebro_guard_config.mode
+		},
+		..cerebro_guard_config
+	};
+	let cerebro_guard =
+		((validator || monitor) && cerebro_guard_config.mode != cerebro_guard::GuardMode::Off).then(|| {
+			Arc::new(cerebro_guard::Shared::new(
+				cerebro_guard_config,
+				Some(&base_path_for_pepl),
+				prometheus_registry.as_ref(),
+			))
+		});
 	if let Some(shared) = &cerebro_guard {
 		task_manager.spawn_handle().spawn_blocking(
 			"cerebro-guard-maintenance",
@@ -446,6 +468,24 @@ async fn start_node_impl(
 				shared.clone(),
 			),
 		);
+		let mainnet =
+			sp_blockchain::HeaderBackend::info(&*client).genesis_hash.0 == cerebro_guard::outside::MAINNET_GENESIS;
+		match cerebro_guard::outside::fetcher(
+			shared.config.lending.screen.ceilings.outside,
+			&shared.config.outside,
+			mainnet,
+		) {
+			Ok(Some(fetcher)) => task_manager.spawn_handle().spawn(
+				"cerebro-guard-outside",
+				Some("cerebro-guard"),
+				fetcher.run(shared.clone()),
+			),
+			Ok(None) => log::info!(
+				target: cerebro_guard::LOG_TARGET,
+				"outside prices are not fetched: the rule is off or no map applies to this chain"
+			),
+			Err(e) => log::error!(target: cerebro_guard::LOG_TARGET, "outside prices are not fetched: {e}"),
+		}
 	}
 
 	// Data provided from the ICE solver worker to RPC API.
@@ -762,7 +802,8 @@ pub async fn start_node(
 		cerebro_guard::GuardConfig::from_cli(
 			&cli.cerebro_guard_config,
 			cli.run.base.base.pool_config.tx_ban_seconds.unwrap_or(30 * 60),
-		),
+		)
+		.map_err(sc_service::Error::Other)?,
 		collator_options,
 		para_id,
 		cli.no_tx_priority_override,

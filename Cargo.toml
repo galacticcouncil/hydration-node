@@ -91,6 +91,7 @@ alloy-sol-types = { version = "0.7", default-features = false }
 approx = "0.5.1"
 async-trait = "0.1"
 bitflags = "1.3.2"
+bs58 = { version = "0.5.1", default-features = false }
 cargo-lock = "10.0.1"
 case = "1.0"
 clap = { version = "4.1.8", features = ["derive"] }
@@ -377,7 +378,6 @@ fp-storage = { git = "https://github.com/galacticcouncil/frontier", rev = "705ce
 pallet-ethereum = { git = "https://github.com/galacticcouncil/frontier", rev = "705ce77dc0f5c77c2566537c0fb389297426a2d4", default-features = false }
 pallet-evm = { git = "https://github.com/galacticcouncil/frontier", rev = "705ce77dc0f5c77c2566537c0fb389297426a2d4", default-features = false }
 pallet-evm-chain-id = { git = "https://github.com/galacticcouncil/frontier", rev = "705ce77dc0f5c77c2566537c0fb389297426a2d4", default-features = false }
-pallet-evm-precompile-dispatch = { git = "https://github.com/galacticcouncil/frontier", rev = "705ce77dc0f5c77c2566537c0fb389297426a2d4", default-features = false }
 pallet-evm-precompile-simple = { git = "https://github.com/galacticcouncil/frontier", rev = "705ce77dc0f5c77c2566537c0fb389297426a2d4", default-features = false }
 pallet-evm-precompile-modexp = { git = "https://github.com/galacticcouncil/frontier", rev = "705ce77dc0f5c77c2566537c0fb389297426a2d4", default-features = false }
 pallet-evm-precompile-bn128 = { git = "https://github.com/galacticcouncil/frontier", rev = "705ce77dc0f5c77c2566537c0fb389297426a2d4", default-features = false }

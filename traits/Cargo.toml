@@ -1,6 +1,6 @@
 [package]
 name = "hydradx-traits"
-version = "5.2.0"
+version = "5.3.0"
 description = "Shared traits"
 authors = ["GalacticCouncil"]
 edition = "2021"
@@ -20,6 +20,7 @@ hydra-dx-math = { workspace = true }
 
 # Substrate dependencies
 frame-support = { workspace = true }
+environmental = { workspace = true }
 frame-system = { workspace = true }
 sp-std = { workspace = true }
 pallet-evm = { workspace = true }
@@ -32,6 +33,7 @@ std = [
     "serde/std",
     "codec/std",
     "frame-support/std",
+    "environmental/std",
     "frame-system/std",
     "sp-std/std",
     "primitives/std",

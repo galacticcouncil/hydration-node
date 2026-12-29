@@ -281,3 +281,65 @@ fn hdx_and_non_hdx_use_different_receivers() {
 		assert_eq!(balance(HDX, &STAKING_POT) - staking_hdx_before, 1000 * ONE);
 	});
 }
+
+#[test]
+fn process_trade_fee_should_send_whole_share_to_redirect_when_redirect_is_set() {
+	ExtBuilder::default().build().execute_with(|| {
+		set_redirect(Some(REDIRECT_ACCOUNT));
+		let amount = 500 * ONE;
+		let pot = FeeProcessor::pot_account_id();
+		let pot_before = balance(DOT, &pot);
+		let referrals_before = balance(DOT, &REFERRALS_POT);
+
+		let result = Pallet::<Test>::process_trade_fee(FEE_SOURCE, ALICE, DOT, amount);
+
+		assert_eq!(result, Ok(Some((amount, REDIRECT_ACCOUNT))));
+		assert_eq!(balance(DOT, &REDIRECT_ACCOUNT), amount);
+		assert_eq!(balance(DOT, &pot), pot_before);
+		assert_eq!(balance(DOT, &REFERRALS_POT), referrals_before);
+		assert_eq!(PendingConversions::<Test>::count(), 0);
+		assert!(raw_fee_calls().is_empty());
+		System::assert_has_event(
+			Event::FeeReceived {
+				asset: DOT,
+				amount,
+				trader: Some(ALICE),
+			}
+			.into(),
+		);
+	});
+}
+
+#[test]
+fn process_trade_fee_should_send_hdx_share_to_redirect_when_redirect_is_set() {
+	ExtBuilder::default().build().execute_with(|| {
+		set_redirect(Some(REDIRECT_ACCOUNT));
+		let amount = 1000 * ONE;
+		let staking_before = balance(HDX, &HDX_STAKING_POT);
+
+		let result = Pallet::<Test>::process_trade_fee(FEE_SOURCE, ALICE, HDX, amount);
+
+		assert_eq!(result, Ok(Some((amount, REDIRECT_ACCOUNT))));
+		assert_eq!(balance(HDX, &REDIRECT_ACCOUNT), amount);
+		assert_eq!(balance(HDX, &HDX_STAKING_POT), staking_before);
+		assert!(hdx_raw_fee_calls().is_empty());
+	});
+}
+
+#[test]
+fn process_trade_fee_should_use_receivers_when_redirect_cannot_take_the_fee() {
+	ExtBuilder::default().build().execute_with(|| {
+		set_redirect(Some(REDIRECT_ACCOUNT));
+		set_hdx_existential_deposit(ONE);
+		let amount = ONE / 2;
+		let staking_before = balance(HDX, &HDX_STAKING_POT);
+		let referrals_before = balance(HDX, &HDX_REFERRALS_POT);
+
+		let result = Pallet::<Test>::process_trade_fee(FEE_SOURCE, ALICE, HDX, amount);
+
+		assert_eq!(result, Ok(Some((amount, FeeProcessor::pot_account_id()))));
+		assert_eq!(balance(HDX, &REDIRECT_ACCOUNT), 0);
+		assert_eq!(balance(HDX, &HDX_STAKING_POT) - staking_before, amount / 2);
+		assert_eq!(balance(HDX, &HDX_REFERRALS_POT) - referrals_before, amount / 2);
+	});
+}

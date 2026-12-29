@@ -2,7 +2,6 @@
 
 use crate::polkadot_test_net::*;
 use cumulus_primitives_core::AggregateMessageOrigin;
-use frame_support::dispatch::GetDispatchInfo;
 use frame_support::traits::{QueueFootprintQuery, ServiceQueues};
 use frame_support::weights::Weight;
 use frame_support::{assert_noop, assert_ok};
@@ -12,7 +11,6 @@ use polkadot_xcm::v5::prelude::*;
 use polkadot_xcm::{VersionedAssets, VersionedXcm};
 use pretty_assertions::assert_eq;
 use primitives::AccountId;
-use sp_runtime::codec::Encode;
 use sp_runtime::DispatchError::BadOrigin;
 use xcm_emulator::{ConvertLocation, TestExt};
 
@@ -86,23 +84,17 @@ fn send_dot_from_hydra_to_bob_on_rococo() -> sp_runtime::DispatchResult {
 }
 
 /// Pays for execution on the sibling from Hydra's sovereign account there, then transfers `UNITS` to BOB.
-fn transact_transfer_to_bob_on_sibling() -> Xcm<()> {
-	let call = pallet_balances::Call::<hydradx_runtime::Runtime>::transfer_allow_death {
-		dest: BOB.into(),
-		value: UNITS,
-	};
+fn transfer_to_bob_on_sibling() -> Xcm<()> {
 	Xcm(vec![
 		WithdrawAsset(native_of(SIBLING_PARA_ID, 900 * UNITS).into()),
 		BuyExecution {
 			fees: native_of(SIBLING_PARA_ID, 800 * UNITS),
 			weight_limit: Unlimited,
 		},
-		Transact {
-			fallback_max_weight: Some(call.get_dispatch_info().call_weight),
-			origin_kind: OriginKind::SovereignAccount,
-			call: hydradx_runtime::RuntimeCall::Balances(call).encode().into(),
+		DepositAsset {
+			assets: Definite(native_of(SIBLING_PARA_ID, UNITS).into()),
+			beneficiary: bob(),
 		},
-		ExpectTransactStatus(MaybeErrorCode::Success),
 		RefundSurplus,
 		DepositAsset {
 			assets: All.into(),
@@ -111,11 +103,11 @@ fn transact_transfer_to_bob_on_sibling() -> Xcm<()> {
 	])
 }
 
-fn send_transact_from_hydra_to_sibling() -> sp_runtime::DispatchResult {
+fn send_transfer_from_hydra_to_sibling() -> sp_runtime::DispatchResult {
 	hydradx_runtime::PolkadotXcm::send(
 		RuntimeOrigin::root(),
 		Box::new(sibling().into_versioned()),
-		Box::new(VersionedXcm::from(transact_transfer_to_bob_on_sibling())),
+		Box::new(VersionedXcm::from(transfer_to_bob_on_sibling())),
 	)
 }
 
@@ -262,22 +254,22 @@ fn polkadot_xcm_send_to_relay_should_fail_when_xcm_send_is_suspended() {
 }
 
 #[test]
-fn polkadot_xcm_send_transact_to_sibling_should_fail_when_xcm_send_is_suspended() {
+fn polkadot_xcm_send_to_sibling_should_fail_when_xcm_send_is_suspended() {
 	TestNet::reset();
 
 	Hydra::execute_with(|| {
-		assert_ok!(send_transact_from_hydra_to_sibling());
+		assert_ok!(send_transfer_from_hydra_to_sibling());
 		suspend_xcm_send();
 
 		assert_noop!(
-			send_transact_from_hydra_to_sibling(),
+			send_transfer_from_hydra_to_sibling(),
 			pallet_xcm::Error::<hydradx_runtime::Runtime>::SendFailure
 		);
 	});
 }
 
 #[test]
-fn polkadot_xcm_send_transact_should_execute_on_sibling_when_xcm_send_is_resumed() {
+fn polkadot_xcm_send_should_execute_on_sibling_when_xcm_send_is_resumed() {
 	TestNet::reset();
 	fund_hydra_sovereign_on_sibling();
 	let bob_balance_before = Sibling::execute_with(|| hydradx_runtime::Balances::free_balance(AccountId::from(BOB)));
@@ -286,7 +278,7 @@ fn polkadot_xcm_send_transact_should_execute_on_sibling_when_xcm_send_is_resumed
 		suspend_xcm_send();
 		assert_ok!(hydradx_runtime::Parameters::resume_xcm_send(RuntimeOrigin::root()));
 
-		assert_ok!(send_transact_from_hydra_to_sibling());
+		assert_ok!(send_transfer_from_hydra_to_sibling());
 	});
 
 	Sibling::execute_with(|| {
@@ -449,7 +441,7 @@ fn inbound_xcmp_transfer_should_execute_when_xcm_execution_is_resumed() {
 }
 
 #[test]
-fn inbound_xcmp_transact_should_not_execute_when_xcm_execution_is_suspended() {
+fn inbound_xcmp_message_should_not_execute_when_xcm_execution_is_suspended() {
 	TestNet::reset();
 	fund_hydra_sovereign_on_sibling();
 	let bob_balance_before = Sibling::execute_with(|| hydradx_runtime::Balances::free_balance(AccountId::from(BOB)));
@@ -459,7 +451,7 @@ fn inbound_xcmp_transact_should_not_execute_when_xcm_execution_is_suspended() {
 	});
 
 	Hydra::execute_with(|| {
-		assert_ok!(send_transact_from_hydra_to_sibling());
+		assert_ok!(send_transfer_from_hydra_to_sibling());
 	});
 
 	Sibling::execute_with(|| {

@@ -232,6 +232,16 @@ impl orml_tokens::Config for Runtime {
 
 parameter_types! {
 	pub ReserveAccount: AccountId = PalletId( * b"curreser").into_account_truncating();
+	// nested calls estimate up to ~1.1 bytes of proof per gas (a 400k-gas token call reached 362 KB in
+	// the integration suite), far above the gas / 4 a transaction gets
+	pub BoundErc20TransferMaxWeight: Weight = Weight::from_parts(
+		<<Runtime as pallet_evm::Config>::GasWeightMapping as pallet_evm::GasWeightMapping>::gas_to_weight(
+			crate::evm::erc20_currency::GAS_LIMIT,
+			false,
+		)
+		.ref_time(),
+		512 * 1024,
+	);
 }
 
 // The latest versions of the orml-currencies pallet don't emit events.
@@ -246,6 +256,7 @@ impl pallet_currencies::Config for Runtime {
 	type GetNativeCurrencyId = NativeAssetId;
 	type RegistryInspect = AssetRegistry;
 	type EgressHandler = circuit_breaker::WithdrawLimitHandler;
+	type BoundErc20TransferMaxWeight = BoundErc20TransferMaxWeight;
 	type WeightInfo = weights::pallet_currencies::HydraWeight<Runtime>;
 }
 
@@ -382,7 +393,7 @@ impl pallet_omnipool::Config for Runtime {
 	type NFTHandler = Uniques;
 	type WeightInfo = weights::pallet_omnipool::HydraWeight<Runtime>;
 	type OmnipoolHooks =
-		OmnipoolHookAdapter<Self::RuntimeOrigin, NativeAssetId, LRNA, Runtime, Currencies, TreasuryAccount>;
+		OmnipoolHookAdapter<Self::RuntimeOrigin, NativeAssetId, LRNA, Runtime, Currencies, OmnipoolProtocolFeeReceiver>;
 	type PriceBarrier = (
 		EnsurePriceWithin<
 			AccountId,
@@ -1494,6 +1505,9 @@ impl pallet_referrals::Config for Runtime {
 
 parameter_types! {
 	pub const LiquidationGasLimit: u64 = 4_000_000;
+	// Collateral and debt both priced through an adapter over a DIA gate with a new round, read through DIA's
+	// decimals adapter: 508,316 gas on the mainnet contracts, the oracle lookups included.
+	pub const LiquidationPokeGasLimit: u64 = 600_000;
 	pub RecordedProofSize: Option<u64> = cumulus_primitives_storage_weight_reclaim::get_proof_size();
 	pub BorrowingTreasuryAccount: AccountId = EVMAccounts::account_id(H160::from(hex!["E52567fF06aCd6CBe7BA94dc777a3126e180B6d9"]));
 }
@@ -1537,6 +1551,7 @@ impl pallet_liquidation::Config for Runtime {
 	type Erc20Mapping = evm::precompiles::erc20_mapping::HydraErc20Mapping;
 	type GasWeightMapping = evm::FixedHydraGasWeightMapping<Runtime>;
 	type GasLimit = LiquidationGasLimit;
+	type PokeGasLimit = LiquidationPokeGasLimit;
 	type ProfitReceiver = BorrowingTreasuryAccount;
 	type RouterWeightInfo = RouterWeightInfo;
 	type WeightInfo = weights::pallet_liquidation::HydraWeight<Runtime>;
@@ -1669,6 +1684,27 @@ parameter_types! {
 	pub IceFeeReceiver: AccountId = IceFeeReceiverPalletId::get().into_account_truncating();
 }
 
+pub struct OmnipoolProtocolFeeReceiver;
+impl Get<Option<AccountId>> for OmnipoolProtocolFeeReceiver {
+	fn get() -> Option<AccountId> {
+		Parameters::fee_receiver(pallet_parameters::FeeStream::OmnipoolProtocol)
+	}
+}
+
+pub struct OmnipoolAssetFeeReceiver;
+impl Get<Option<AccountId>> for OmnipoolAssetFeeReceiver {
+	fn get() -> Option<AccountId> {
+		Parameters::fee_receiver(pallet_parameters::FeeStream::OmnipoolAsset)
+	}
+}
+
+pub struct IceMatchedFeeReceiver;
+impl Get<AccountId> for IceMatchedFeeReceiver {
+	fn get() -> AccountId {
+		Parameters::fee_receiver(pallet_parameters::FeeStream::IceMatched).unwrap_or_else(IceFeeReceiver::get)
+	}
+}
+
 /// Simulator configuration for the ICE pallet
 /// Bundles simulators and route discovery strategy for the solver
 pub struct HydrationSimulatorConfig;
@@ -1717,7 +1753,7 @@ impl pallet_ice::Config for Runtime {
 	type Currency = Currencies;
 	type PalletId = IcePalletId;
 	type MatchedFee = IceFee;
-	type FeeReceiver = IceFeeReceiver;
+	type FeeReceiver = IceMatchedFeeReceiver;
 	type AuthorityOrigin = EitherOf<EnsureRoot<Self::AccountId>, TechCommitteeMajority>;
 	type RegistryHandler = AssetRegistry;
 	type Simulator = HydrationSimulatorConfig;
@@ -2261,5 +2297,6 @@ impl pallet_fee_processor::Config for Runtime {
 		HdxStakingFeeReceiver,
 		ReferralsFeeReceiver,
 	);
+	type Redirect = OmnipoolAssetFeeReceiver;
 	type WeightInfo = weights::pallet_fee_processor::HydraWeight<Runtime>;
 }

@@ -249,7 +249,7 @@ checksum = "4436e0292ab1bb631b42973c61205e704475fe8126af845c8d923c0996328127"
 
 [[package]]
 name = "amm-simulator"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ethabi",
  "evm",
@@ -263,6 +263,7 @@ dependencies = [
  "num_enum",
  "pallet-liquidation",
  "pallet-omnipool",
+ "pallet-parameters 1.7.0",
  "pallet-stableswap",
  "parity-scale-codec",
  "precompile-utils",
@@ -1735,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "cerebro-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hydra-dx-math",
  "primitive-types 0.13.1",
@@ -1743,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "cerebro-hydration"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cerebro-core",
  "fp-evm",
@@ -1760,16 +1761,21 @@ dependencies = [
  "pallet-balances",
  "pallet-currencies",
  "pallet-ema-oracle",
+ "pallet-ethereum",
  "pallet-evm",
  "pallet-evm-accounts",
+ "pallet-gigahdx",
+ "pallet-gigahdx-rewards",
  "pallet-omnipool",
  "pallet-omnipool-liquidity-mining",
  "pallet-otc",
+ "pallet-referrals",
  "pallet-route-executor",
  "pallet-stableswap",
  "pallet-staking 5.3.0",
  "pallet-transaction-multi-payment",
  "pallet-transaction-payment",
+ "pallet-treasury",
  "pallet-xyk",
  "pallet-xyk-liquidity-mining",
  "parity-scale-codec",
@@ -1780,6 +1786,7 @@ dependencies = [
  "sp-core",
  "sp-io",
  "sp-runtime",
+ "staging-xcm",
  "ureq",
 ]
 
@@ -5749,7 +5756,7 @@ dependencies = [
 
 [[package]]
 name = "hydra-dx-math"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "approx",
  "criterion",
@@ -5771,10 +5778,11 @@ dependencies = [
 
 [[package]]
 name = "hydradx"
-version = "17.8.0"
+version = "17.9.0"
 dependencies = [
  "amm-simulator",
  "async-trait",
+ "bs58",
  "cerebro-core",
  "cerebro-hydration",
  "clap",
@@ -5870,6 +5878,7 @@ dependencies = [
  "sp-std",
  "sp-storage",
  "sp-timestamp",
+ "sp-trie",
  "substrate-frame-rpc-system",
  "substrate-prometheus-endpoint",
  "substrate-state-trie-migration-rpc",
@@ -5880,7 +5889,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx-adapters"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cumulus-pallet-parachain-system",
  "ethabi",
@@ -5937,7 +5946,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx-runtime"
-version = "465.0.0"
+version = "467.0.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -6017,7 +6026,6 @@ dependencies = [
  "pallet-evm-precompile-blake2",
  "pallet-evm-precompile-bn128",
  "pallet-evm-precompile-call-permit",
- "pallet-evm-precompile-dispatch",
  "pallet-evm-precompile-flash-loan",
  "pallet-evm-precompile-lock-manager",
  "pallet-evm-precompile-modexp",
@@ -6042,7 +6050,7 @@ dependencies = [
  "pallet-omnipool-liquidity-mining",
  "pallet-otc",
  "pallet-otc-settlements",
- "pallet-parameters 1.6.0",
+ "pallet-parameters 1.7.0",
  "pallet-preimage",
  "pallet-proxy",
  "pallet-referenda",
@@ -6110,8 +6118,9 @@ dependencies = [
 
 [[package]]
 name = "hydradx-traits"
-version = "5.2.0"
+version = "5.3.0"
 dependencies = [
+ "environmental",
  "frame-support",
  "frame-system",
  "hydra-dx-math",
@@ -9241,7 +9250,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-circuit-breaker"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -9385,7 +9394,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-currencies"
-version = "4.2.0"
+version = "4.3.0"
 dependencies = [
  "frame-support",
  "frame-system",
@@ -9485,7 +9494,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-dispenser"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -9516,7 +9525,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-duster"
-version = "3.8.0"
+version = "3.8.1"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -9549,7 +9558,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-dynamic-evm-fee"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -9562,7 +9571,7 @@ dependencies = [
  "pallet-balances",
  "pallet-currencies",
  "pallet-evm",
- "pallet-parameters 1.6.0",
+ "pallet-parameters 1.7.0",
  "pallet-transaction-payment",
  "parity-scale-codec",
  "primitives",
@@ -9725,7 +9734,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-evm-accounts"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -9813,18 +9822,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pallet-evm-precompile-dispatch"
-version = "2.0.0-dev"
-source = "git+https://github.com/galacticcouncil/frontier?rev=705ce77dc0f5c77c2566537c0fb389297426a2d4#705ce77dc0f5c77c2566537c0fb389297426a2d4"
-dependencies = [
- "fp-evm",
- "frame-support",
- "pallet-evm",
- "parity-scale-codec",
- "sp-runtime",
-]
-
-[[package]]
 name = "pallet-evm-precompile-flash-loan"
 version = "1.2.0"
 dependencies = [
@@ -9852,7 +9849,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-evm-precompile-lock-manager"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "fp-evm",
  "frame-support",
@@ -9908,7 +9905,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-fee-processor"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -10230,7 +10227,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-liquidation"
-version = "2.8.0"
+version = "2.9.0"
 dependencies = [
  "environmental",
  "ethabi",
@@ -10499,7 +10496,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-omnipool"
-version = "7.8.0"
+version = "7.9.0"
 dependencies = [
  "bitflags 1.3.2",
  "frame-benchmarking",
@@ -10559,7 +10556,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-otc"
-version = "2.5.1"
+version = "2.5.2"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -10582,7 +10579,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-otc-settlements"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -10630,10 +10627,12 @@ dependencies = [
 
 [[package]]
 name = "pallet-parameters"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "frame-support",
  "frame-system",
+ "hydradx-traits",
+ "pallet-balances",
  "parity-scale-codec",
  "scale-info",
  "sp-core",
@@ -10781,7 +10780,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-route-executor"
-version = "2.12.3"
+version = "2.12.4"
 dependencies = [
  "frame-benchmarking",
  "frame-support",
@@ -11103,7 +11102,7 @@ dependencies = [
 
 [[package]]
 name = "pallet-transaction-multi-payment"
-version = "11.0.0"
+version = "11.0.1"
 dependencies = [
  "fp-evm",
  "frame-support",
@@ -11583,7 +11582,7 @@ dependencies = [
 
 [[package]]
 name = "pepl-worker"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "amm-simulator",
  "clap",
@@ -11630,7 +11629,7 @@ dependencies = [
 
 [[package]]
 name = "pepl-worker-support"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ethabi",
  "evm",
@@ -14268,7 +14267,7 @@ checksum = "48fd7bd8a6377e15ad9d42a8ec25371b94ddc67abe7c8b9127bec79bebaaae18"
 
 [[package]]
 name = "runtime-integration-tests"
-version = "1.130.3"
+version = "1.131.0"
 dependencies = [
  "amm-simulator",
  "cerebro-core",
@@ -14352,6 +14351,7 @@ dependencies = [
  "pallet-omnipool-liquidity-mining",
  "pallet-otc",
  "pallet-otc-settlements",
+ "pallet-parameters 1.7.0",
  "pallet-proxy",
  "pallet-referenda",
  "pallet-referrals",
