@@ -1,6 +1,7 @@
 use crate::assert_reserved_balance;
 use crate::erc20::{bind_erc20, deploy_token_contract};
 use crate::polkadot_test_net::*;
+use frame_support::dispatch::GetDispatchInfo;
 use frame_support::pallet_prelude::Pays;
 use frame_support::storage::with_transaction;
 use frame_support::traits::{fungibles::Mutate as _, ExistenceRequirement, OnInitialize};
@@ -183,6 +184,74 @@ fn contract_bound_deposit_should_lock_only_the_excess_when_a_receipt_exists() {
 		assert_ok!(Currencies::deposit(asset, &beneficiary, 101));
 		assert_eq!(deposit_receipt(asset, &beneficiary), 12);
 		assert_eq!(Currencies::free_balance(asset, &beneficiary), 191);
+	});
+}
+
+fn release_deposit_base_weight() -> Weight {
+	use pallet_circuit_breaker::weights::WeightInfo;
+	<Runtime as pallet_circuit_breaker::Config>::WeightInfo::release_deposit()
+}
+
+fn release_deposit_declared_weight(who: &AccountId, asset_id: AssetId) -> Weight {
+	RuntimeCall::CircuitBreaker(pallet_circuit_breaker::Call::release_deposit {
+		who: who.clone(),
+		asset_id,
+	})
+	.get_dispatch_info()
+	.call_weight
+}
+
+/// 4 reads and 3 writes of receipt bookkeeping that the benchmark does not cover.
+const BOUND_RELEASE_BOOKKEEPING: Weight = Weight::from_parts(400_000_000, 0);
+
+#[test]
+fn release_deposit_should_declare_contract_call_weight_when_asset_is_contract_bound() {
+	with_limited_contract(0, |asset, beneficiary| {
+		assert_eq!(
+			release_deposit_declared_weight(&beneficiary, asset),
+			release_deposit_base_weight() + BOUND_RELEASE_BOOKKEEPING + Weight::from_parts(10_000_000_000, 512 * 1024)
+		);
+	});
+}
+
+#[test]
+fn release_deposit_should_return_metered_contract_weight_when_asset_is_contract_bound() {
+	with_limited_contract(101, |asset, beneficiary| {
+		assert_ok!(Currencies::deposit(asset, &beneficiary, 101));
+		assert_eq!(deposit_receipt(asset, &beneficiary), 10);
+		go_to_block(System::block_number() + DAYS);
+
+		let post_info =
+			CircuitBreaker::release_deposit(RuntimeOrigin::signed(CHARLIE.into()), beneficiary.clone(), asset).unwrap();
+
+		assert_eq!(post_info.pays_fee, Pays::No);
+		// 30_250 gas for the transfer out of the reserve account
+		assert_eq!(
+			post_info.actual_weight,
+			Some(release_deposit_base_weight() + BOUND_RELEASE_BOOKKEEPING + Weight::from_parts(756_250_000, 4_362))
+		);
+		assert_eq!(Currencies::free_balance(asset, &beneficiary), 101);
+		assert_eq!(deposit_receipt(asset, &beneficiary), 0);
+	});
+}
+
+#[test]
+fn release_deposit_should_charge_only_benchmarked_weight_when_asset_is_not_contract_bound() {
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		let deposit_limit = 100 * UNITS;
+		update_deposit_limit(DAI, deposit_limit).unwrap();
+		assert_ok!(Currencies::deposit(DAI, &BOB.into(), deposit_limit + UNITS));
+		go_to_block(System::block_number() + DAYS);
+
+		assert_eq!(
+			release_deposit_declared_weight(&BOB.into(), DAI),
+			release_deposit_base_weight()
+		);
+		let post_info = CircuitBreaker::release_deposit(RuntimeOrigin::signed(ALICE.into()), BOB.into(), DAI).unwrap();
+
+		assert_eq!(post_info.pays_fee, Pays::No);
+		assert_eq!(post_info.actual_weight, Some(release_deposit_base_weight()));
 	});
 }
 
@@ -428,10 +497,9 @@ fn release_deposit_should_release_asset_when_lockdown_expires() {
 		go_to_block(DAYS + 5);
 
 		//Act
-		assert_ok!(
-			CircuitBreaker::release_deposit(RuntimeOrigin::signed(ALICE.into()), ALICE.into(), DAI),
-			Pays::No.into()
-		);
+		let post_info =
+			CircuitBreaker::release_deposit(RuntimeOrigin::signed(ALICE.into()), ALICE.into(), DAI).unwrap();
+		assert_eq!(post_info.pays_fee, Pays::No);
 
 		assert_reserved_balance!(&ALICE.into(), DAI, 0);
 		assert_eq!(
