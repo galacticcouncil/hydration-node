@@ -432,6 +432,19 @@ cumulus_pallet_parachain_system::register_validate_block! {
 	BlockExecutor = cumulus_pallet_aura_ext::BlockExecutor::<Runtime, Executive>,
 }
 
+fn is_refused_contract_creation(call: &pallet_ethereum::Call<Runtime>, source: H160) -> bool {
+	let pallet_ethereum::Call::transact { transaction } = call else {
+		return false;
+	};
+	let action = match transaction {
+		EthereumTransaction::Legacy(t) => &t.action,
+		EthereumTransaction::EIP2930(t) => &t.action,
+		EthereumTransaction::EIP1559(t) => &t.action,
+		EthereumTransaction::EIP7702(t) => &t.destination,
+	};
+	matches!(action, ethereum::TransactionAction::Create) && !EVMAccounts::can_deploy_contracts(source)
+}
+
 impl fp_self_contained::SelfContainedCall for RuntimeCall {
 	type SignedInfo = H160;
 
@@ -456,7 +469,12 @@ impl fp_self_contained::SelfContainedCall for RuntimeCall {
 		len: usize,
 	) -> Option<TransactionValidity> {
 		match self {
-			RuntimeCall::Ethereum(call) => call.validate_self_contained(info, dispatch_info, len),
+			RuntimeCall::Ethereum(call) => {
+				if is_refused_contract_creation(call, *info) {
+					return Some(Err(TransactionValidityError::Invalid(InvalidTransaction::BadSigner)));
+				}
+				call.validate_self_contained(info, dispatch_info, len)
+			}
 			_ => None,
 		}
 	}
@@ -471,6 +489,9 @@ impl fp_self_contained::SelfContainedCall for RuntimeCall {
 			RuntimeCall::Ethereum(call) => {
 				// don't allow on-chain EVM transactions from a bound address
 				if EVMAccounts::bound_account_id(*info).is_some() {
+					return Some(Err(TransactionValidityError::Invalid(InvalidTransaction::BadSigner)));
+				}
+				if is_refused_contract_creation(call, *info) {
 					return Some(Err(TransactionValidityError::Invalid(InvalidTransaction::BadSigner)));
 				}
 				call.pre_dispatch_self_contained(info, dispatch_info, len)

@@ -3386,6 +3386,7 @@ mod contract_deployment {
 	use ethereum::{
 		eip2930::TransactionSignature, EIP1559Transaction, EIP1559TransactionMessage, TransactionAction, TransactionV2,
 	};
+	use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
 
 	fn fund_alith() {
 		assert_ok!(hydradx_runtime::Currencies::update_balance(
@@ -3484,8 +3485,8 @@ mod contract_deployment {
 			);
 
 			assert_eq!(
-				res.unwrap().unwrap_err(),
-				DispatchError::from(pallet_evm::Error::<hydradx_runtime::Runtime>::CreateOriginNotAllowed)
+				res,
+				Err(TransactionValidityError::Invalid(InvalidTransaction::BadSigner))
 			);
 			assert!(!executed_ok());
 		});
