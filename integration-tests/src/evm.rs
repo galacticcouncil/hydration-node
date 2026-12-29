@@ -3386,6 +3386,7 @@ mod contract_deployment {
 	use ethereum::{
 		eip2930::TransactionSignature, EIP1559Transaction, EIP1559TransactionMessage, TransactionAction, TransactionV2,
 	};
+	use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
 
 	fn fund_alith() {
 		assert_ok!(hydradx_runtime::Currencies::update_balance(
@@ -3484,8 +3485,8 @@ mod contract_deployment {
 			);
 
 			assert_eq!(
-				res.unwrap().unwrap_err(),
-				DispatchError::from(pallet_evm::Error::<hydradx_runtime::Runtime>::CreateOriginNotAllowed)
+				res,
+				Err(TransactionValidityError::Invalid(InvalidTransaction::BadSigner))
 			);
 			assert!(!executed_ok());
 		});
@@ -6801,6 +6802,292 @@ mod proxy_fee_payer {
 			assert_eq!(evm_fee_payer(), Some(controller));
 
 			clear_evm_fee_payer();
+			assert_eq!(evm_fee_payer(), None);
+		});
+	}
+}
+
+mod evm_call_value {
+	use super::{init_omnipool_with_oracle_for_block_10, set_evm_account_currency};
+	use crate::polkadot_test_net::*;
+	use fp_rpc::runtime_decl_for_ethereum_runtime_rpc_api::EthereumRuntimeRPCApi;
+	use frame_support::dispatch::DispatchResultWithPostInfo;
+	use frame_support::traits::fungible::Inspect;
+	use frame_support::traits::tokens::{Fortitude, Preservation};
+	use frame_support::{assert_noop, assert_ok};
+	use frame_system::RawOrigin;
+	use hydradx_adapters::price::ConvertBalance;
+	use hydradx_runtime::evm::evm_fee_payer;
+	use hydradx_runtime::types::TenMinutesOraclePrice;
+	use hydradx_runtime::{
+		Balances, Currencies, Dispatcher, DynamicEvmFee, Proxy, ProxyType, Runtime, RuntimeCall, RuntimeOrigin, Tokens,
+		EVM,
+	};
+	use orml_traits::{GetByKey, MultiCurrency};
+	use pallet_evm::{ExitError, ExitReason, FeeCalculator};
+	use pretty_assertions::assert_eq;
+	use primitives::Balance;
+	use sp_core::U256;
+	use sp_runtime::traits::Convert;
+	use xcm_emulator::TestExt;
+
+	const GAS_LIMIT: u64 = 100_000;
+
+	fn gas_price() -> U256 {
+		DynamicEvmFee::min_gas_price().0
+	}
+
+	fn max_gas_fee() -> Balance {
+		(gas_price() * U256::from(GAS_LIMIT)).as_u128()
+	}
+
+	fn weth_ed() -> Balance {
+		<Runtime as orml_tokens::Config>::ExistentialDeposits::get(&WETH)
+	}
+
+	fn set_weth(who: AccountId, amount: Balance) {
+		assert_ok!(Tokens::set_balance(RawOrigin::Root.into(), who, WETH, amount, 0));
+	}
+
+	fn set_hdx(who: AccountId, amount: Balance) {
+		assert_ok!(Balances::force_set_balance(RawOrigin::Root.into(), who, amount));
+	}
+
+	fn spendable_hdx_in_weth(who: &AccountId) -> Balance {
+		let hdx = Balances::reducible_balance(who, Preservation::Preserve, Fortitude::Polite);
+		ConvertBalance::<TenMinutesOraclePrice>::convert((HDX, WETH, hdx))
+			.expect("HDX/WETH oracle price is populated")
+			.0
+	}
+
+	fn assert_hdx_covers_only_gas(who: &AccountId, value: Balance) {
+		let hdx_in_weth = spendable_hdx_in_weth(who);
+		assert!(hdx_in_weth >= max_gas_fee());
+		assert!(hdx_in_weth < value);
+	}
+
+	fn send_value(value: Balance) -> DispatchResultWithPostInfo {
+		EVM::call(
+			evm_signed_origin(evm_address()),
+			evm_address(),
+			evm_address2(),
+			vec![],
+			U256::from(value),
+			GAS_LIMIT,
+			gas_price(),
+			None,
+			None,
+			vec![],
+			vec![],
+		)
+	}
+
+	#[test]
+	fn evm_call_should_transfer_value_when_fee_currency_covers_only_gas() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+			set_evm_account_currency(HDX);
+
+			let value = to_ether(1);
+			set_weth(evm_account(), value + weth_ed());
+			set_hdx(evm_account(), 10 * UNITS);
+			assert_hdx_covers_only_gas(&evm_account(), value);
+			let recipient_weth = Currencies::free_balance(WETH, &evm_account2());
+
+			assert_ok!(send_value(value));
+
+			assert_eq!(Currencies::free_balance(WETH, &evm_account2()), recipient_weth + value);
+			assert_eq!(Currencies::free_balance(WETH, &evm_account()), weth_ed());
+			assert!(Balances::free_balance(evm_account()) < 10 * UNITS);
+		});
+	}
+
+	#[test]
+	fn eth_call_should_succeed_when_fee_currency_covers_only_gas() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+			set_evm_account_currency(HDX);
+
+			let value = to_ether(1);
+			set_weth(evm_account(), value + weth_ed());
+			set_hdx(evm_account(), 10 * UNITS);
+			assert_hdx_covers_only_gas(&evm_account(), value);
+
+			let info = Runtime::call(
+				evm_address(),
+				evm_address2(),
+				vec![],
+				U256::from(value),
+				GAS_LIMIT.into(),
+				Some(gas_price()),
+				None,
+				None,
+				false,
+				None,
+				None,
+			)
+			.unwrap();
+
+			assert!(info.exit_reason.is_succeed());
+		});
+	}
+
+	#[test]
+	fn evm_call_should_fail_when_neither_weth_nor_fee_currency_covers_value() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+			set_evm_account_currency(HDX);
+
+			let value = to_ether(1);
+			set_weth(evm_account(), value / 2);
+			set_hdx(evm_account(), 10 * UNITS);
+			assert_hdx_covers_only_gas(&evm_account(), value / 2);
+
+			assert_noop!(
+				send_value(value).map_err(|e| e.error),
+				pallet_evm::Error::<Runtime>::BalanceLow
+			);
+		});
+	}
+
+	#[test]
+	fn evm_call_should_fail_when_value_is_covered_only_by_weth_and_fee_currency_combined() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+			set_evm_account_currency(HDX);
+
+			set_hdx(evm_account(), 1_000 * UNITS);
+			let hdx_in_weth = spendable_hdx_in_weth(&evm_account());
+			let value = hdx_in_weth;
+			let spendable_weth = value / 2;
+			set_weth(evm_account(), spendable_weth + weth_ed());
+			assert!(hdx_in_weth < max_gas_fee() + value);
+			assert!(hdx_in_weth + spendable_weth >= max_gas_fee() + value);
+
+			assert_noop!(
+				send_value(value).map_err(|e| e.error),
+				pallet_evm::Error::<Runtime>::BalanceLow
+			);
+		});
+	}
+
+	#[test]
+	fn evm_call_should_reach_evm_when_fee_currency_covers_value_above_weth() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+			set_evm_account_currency(HDX);
+
+			let value = max_gas_fee();
+			set_weth(evm_account(), value / 2);
+			set_hdx(evm_account(), 1_000 * UNITS);
+			assert!(spendable_hdx_in_weth(&evm_account()) >= max_gas_fee() + value);
+			let recipient_weth = Currencies::free_balance(WETH, &evm_account2());
+
+			assert_ok!(send_value(value));
+
+			assert_eq!(
+				Dispatcher::last_evm_call_exit_reason(),
+				Some(ExitReason::Error(ExitError::OutOfFund))
+			);
+			assert_eq!(Currencies::free_balance(WETH, &evm_account2()), recipient_weth);
+			assert_eq!(Currencies::free_balance(WETH, &evm_account()), value / 2);
+		});
+	}
+
+	#[test]
+	fn evm_call_should_fail_when_weth_fee_account_is_short_of_gas_plus_value() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+
+			let value = to_ether(1);
+			set_weth(evm_account(), weth_ed() + max_gas_fee() + value - 1);
+			set_hdx(evm_account(), 1_000 * UNITS);
+
+			assert_noop!(
+				send_value(value).map_err(|e| e.error),
+				pallet_evm::Error::<Runtime>::BalanceLow
+			);
+		});
+	}
+
+	#[test]
+	fn evm_call_should_transfer_value_when_weth_fee_account_covers_gas_plus_value() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+
+			let value = to_ether(1);
+			set_weth(evm_account(), weth_ed() + max_gas_fee() + value);
+			let recipient_weth = Currencies::free_balance(WETH, &evm_account2());
+
+			assert_ok!(send_value(value));
+
+			assert_eq!(Currencies::free_balance(WETH, &evm_account2()), recipient_weth + value);
+		});
+	}
+
+	#[test]
+	fn dispatch_with_fee_payer_should_take_value_from_source_when_fee_payer_holds_no_weth() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+
+			let fee_payer: AccountId = [99u8; 32].into();
+			let value = to_ether(1);
+			set_weth(evm_account(), value + weth_ed());
+			set_hdx(evm_account(), 100_000 * UNITS);
+			set_hdx(fee_payer.clone(), 10 * UNITS);
+			assert_hdx_covers_only_gas(&fee_payer, value);
+			assert_eq!(Currencies::free_balance(WETH, &fee_payer), 0);
+
+			assert_ok!(Proxy::add_proxy(
+				RuntimeOrigin::signed(evm_account()),
+				fee_payer.clone(),
+				ProxyType::Any,
+				0,
+			));
+			let source_hdx = Balances::free_balance(evm_account());
+			let recipient_weth = Currencies::free_balance(WETH, &evm_account2());
+
+			let evm_call = RuntimeCall::EVM(pallet_evm::Call::call {
+				source: evm_address(),
+				target: evm_address2(),
+				input: vec![],
+				value: U256::from(value),
+				gas_limit: GAS_LIMIT,
+				max_fee_per_gas: gas_price(),
+				max_priority_fee_per_gas: None,
+				nonce: None,
+				access_list: vec![],
+				authorization_list: vec![],
+			});
+			assert_ok!(Dispatcher::dispatch_with_fee_payer(
+				RuntimeOrigin::signed(fee_payer.clone()),
+				Box::new(RuntimeCall::Proxy(pallet_proxy::Call::proxy {
+					real: evm_account(),
+					force_proxy_type: None,
+					call: Box::new(evm_call),
+				})),
+			));
+
+			assert_eq!(Currencies::free_balance(WETH, &evm_account2()), recipient_weth + value);
+			assert_eq!(Currencies::free_balance(WETH, &evm_account()), weth_ed());
+			assert_eq!(Balances::free_balance(evm_account()), source_hdx);
+			assert!(Balances::free_balance(&fee_payer) < 10 * UNITS);
 			assert_eq!(evm_fee_payer(), None);
 		});
 	}

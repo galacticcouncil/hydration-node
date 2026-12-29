@@ -21,7 +21,7 @@ use hydradx_traits::evm::CallContext;
 use hydradx_traits::evm::Erc20Encoding;
 use hydradx_traits::evm::ERC20;
 use libsecp256k1::{sign, Message, SecretKey};
-use orml_traits::MultiCurrency;
+use orml_traits::{GetByKey, MultiCurrency};
 use pallet_evm_accounts::EvmNonceProvider;
 use pallet_transaction_multi_payment::EVMPermit;
 use pretty_assertions::assert_eq;
@@ -2493,6 +2493,92 @@ fn dispatch_permit_fee_currency_override_works_with_any_to_address() {
 	})
 }
 
+fn sign_value_permit(target: H160, value: Balance, gas_limit: u64, deadline: U256) -> (u8, H256, H256) {
+	let permit = pallet_evm_precompile_call_permit::CallPermitPrecompile::<Runtime>::generate_permit(
+		CALLPERMIT,
+		alith_evm_address(),
+		target,
+		U256::from(value),
+		vec![],
+		gas_limit,
+		U256::zero(),
+		deadline,
+	);
+	let secret_key = SecretKey::parse(&alith_secret_key()).unwrap();
+	let (rs, v) = sign(&Message::parse(&permit), &secret_key);
+	(v.serialize(), H256::from(rs.r.b32()), H256::from(rs.s.b32()))
+}
+
+#[test]
+fn dispatch_permit_should_transfer_value_when_fee_currency_covers_only_gas() {
+	TestNet::reset();
+
+	Hydra::execute_with(|| {
+		init_omnipool_with_oracle_for_block_10();
+
+		let source = alith_evm_address();
+		let source_acc = MockAccount::new(alith_truncated_account());
+		let target = evm_address2();
+		let target_acc = MockAccount::new(evm_account2());
+		let value = to_ether(1);
+		let initial_source_weth = 2 * value;
+		let initial_source_hdx = 10 * UNITS;
+
+		assert_ok!(Tokens::set_balance(
+			RawOrigin::Root.into(),
+			source_acc.address(),
+			WETH,
+			initial_source_weth,
+			0,
+		));
+		assert_ok!(Balances::force_set_balance(
+			RawOrigin::Root.into(),
+			source_acc.address(),
+			initial_source_hdx,
+		));
+		assert_ok!(MultiTransactionPayment::set_currency(
+			RuntimeOrigin::signed(source_acc.address()),
+			HDX,
+		));
+		let initial_target_weth = target_acc.balance(WETH);
+
+		let gas_limit = 100_000;
+		let deadline = U256::from(1_000_000_000_000u128);
+		let (v, r, s) = sign_value_permit(target, value, gas_limit, deadline);
+
+		assert_ok!(MultiTransactionPayment::validate_unsigned(
+			TransactionSource::External,
+			&pallet_transaction_multi_payment::Call::dispatch_permit {
+				from: source,
+				to: target,
+				value: U256::from(value),
+				data: vec![],
+				gas_limit,
+				deadline,
+				v,
+				r,
+				s,
+			},
+		));
+		assert_ok!(MultiTransactionPayment::dispatch_permit(
+			RuntimeOrigin::none(),
+			source,
+			target,
+			U256::from(value),
+			vec![],
+			gas_limit,
+			deadline,
+			v,
+			r,
+			s,
+		));
+
+		assert_eq!(target_acc.balance(WETH), initial_target_weth + value);
+		assert_eq!(source_acc.balance(WETH), initial_source_weth - value);
+		assert!(source_acc.balance(HDX) < initial_source_hdx);
+	});
+}
+
 #[cfg(test)]
 mod sponsored_paymaster {
 	use super::*;
@@ -2583,6 +2669,58 @@ mod sponsored_paymaster {
 		);
 
 		(result, MockAccount::new(alith_truncated_account()), inner_call)
+	}
+
+	#[test]
+	fn signed_dispatch_permit_should_take_value_from_source_when_paymaster_pays_gas_in_weth() {
+		TestNet::reset();
+
+		Hydra::execute_with(|| {
+			init_omnipool_with_oracle_for_block_10();
+
+			let source_acc = MockAccount::new(alith_truncated_account());
+			let paymaster_acc = MockAccount::new(paymaster_account());
+			let target_acc = MockAccount::new(evm_account2());
+			let value = to_ether(1);
+			let gas_limit = 100_000;
+			let (gas_price, _) = <Runtime as pallet_transaction_multi_payment::Config>::EvmPermit::gas_price();
+			let max_gas_fee = (gas_price * U256::from(gas_limit)).as_u128();
+			let weth_ed = <Runtime as orml_tokens::Config>::ExistentialDeposits::get(&WETH);
+
+			for (who, weth) in [(&source_acc, value + weth_ed), (&paymaster_acc, max_gas_fee + weth_ed)] {
+				assert_ok!(Tokens::set_balance(
+					RawOrigin::Root.into(),
+					who.address(),
+					WETH,
+					weth,
+					0,
+				));
+			}
+			assert_ok!(MultiTransactionPayment::set_currency(
+				RuntimeOrigin::signed(paymaster_acc.address()),
+				WETH,
+			));
+			let initial_target_weth = target_acc.balance(WETH);
+
+			let deadline = U256::from(1_000_000_000_000u128);
+			let (v, r, s) = sign_value_permit(evm_address2(), value, gas_limit, deadline);
+			assert_ok!(MultiTransactionPayment::dispatch_permit(
+				RuntimeOrigin::signed(paymaster_acc.address()),
+				alith_evm_address(),
+				evm_address2(),
+				U256::from(value),
+				vec![],
+				gas_limit,
+				deadline,
+				v,
+				r,
+				s,
+			));
+
+			assert_eq!(target_acc.balance(WETH), initial_target_weth + value);
+			assert_eq!(source_acc.balance(WETH), weth_ed);
+			assert!(paymaster_acc.balance(WETH) < max_gas_fee + weth_ed);
+		});
 	}
 
 	#[test]

@@ -28,7 +28,7 @@ use crate::evm::WethAssetId;
 use ethereum::AuthorizationList;
 use fp_evm::{Account, StateOverride, TransactionValidationError};
 use frame_support::traits::Get;
-use hydradx_traits::AccountFeeCurrencyBalanceInCurrency;
+use hydradx_traits::{AccountFeeCurrency, AccountFeeCurrencyBalanceInCurrency};
 use pallet_evm::runner::Runner;
 use pallet_evm::{AccountProvider, AddressMapping, CallInfo, Config, CreateInfo, FeeCalculator, RunnerError};
 use pallet_genesis_history::migration::Weight;
@@ -37,14 +37,15 @@ use primitives::{AccountId, AssetId, Balance};
 use sp_runtime::traits::UniqueSaturatedInto;
 use sp_std::vec::Vec;
 
-pub struct WrapRunner<T, R, B>(sp_std::marker::PhantomData<(T, R, B)>);
+pub struct WrapRunner<T, R, B, AC>(sp_std::marker::PhantomData<(T, R, B, AC)>);
 
-impl<T, R, B> Runner<T> for WrapRunner<T, R, B>
+impl<T, R, B, AC> Runner<T> for WrapRunner<T, R, B, AC>
 where
 	T: Config + pallet_dispatcher::Config + frame_system::Config,
 	R: Runner<T>,
 	<R as pallet_evm::Runner<T>>::Error: core::convert::From<TransactionValidationError>,
 	B: AccountFeeCurrencyBalanceInCurrency<AssetId, T::AccountId, Output = (Balance, Weight)>,
+	AC: AccountFeeCurrency<T::AccountId, AssetId = AssetId>,
 	T::AddressMapping: pallet_evm::AddressMapping<T::AccountId>,
 	T::AccountId: From<AccountId>,
 	pallet_evm::AccountIdOf<T>: From<T::AccountId>,
@@ -73,16 +74,32 @@ where
 		let evm_account_id = T::AddressMapping::into_account_id(source);
 		let account_nonce = T::AccountProvider::account_nonce(&evm_account_id.clone().into());
 
-		let fee_payer = evm_fee_payer().map(T::AccountId::from).unwrap_or(evm_account_id);
+		let fee_payer = evm_fee_payer()
+			.map(T::AccountId::from)
+			.unwrap_or_else(|| evm_account_id.clone());
 		let (balance, b_weight) = B::get_balance_in_currency(evm_currency, &fee_payer);
+		let mut balance = U256::from(UniqueSaturatedInto::<u128>::unique_saturated_into(balance));
+		let mut inner_weight = T::DbWeight::get().reads(1).saturating_add(b_weight);
 
-		let (source_account, inner_weight) = (
-			Account {
-				nonce: U256::from(UniqueSaturatedInto::<u128>::unique_saturated_into(account_nonce)),
-				balance: U256::from(UniqueSaturatedInto::<u128>::unique_saturated_into(balance)),
-			},
-			T::DbWeight::get().reads(1).saturating_add(b_weight),
-		);
+		// `value` is debited from the source's evm currency, not from the fee payer's fee currency.
+		// All or nothing: crediting a partial balance would let a call that cannot deliver `value` charge gas
+		// and return `Ok`, so an enclosing batch would commit without the transfer.
+		if !value.is_zero() {
+			let single_balance = fee_payer == evm_account_id && AC::get(&fee_payer) == evm_currency;
+			inner_weight.saturating_accrue(T::DbWeight::get().reads(1));
+			if !single_balance {
+				let (source_basic, basic_weight) = pallet_evm::Pallet::<T>::account_basic(&source);
+				inner_weight.saturating_accrue(basic_weight);
+				if source_basic.balance >= value {
+					balance = balance.saturating_add(value);
+				}
+			}
+		}
+
+		let source_account = Account {
+			nonce: U256::from(UniqueSaturatedInto::<u128>::unique_saturated_into(account_nonce)),
+			balance,
+		};
 		weight = weight.saturating_add(inner_weight);
 
 		let _ = fp_evm::CheckEvmTransaction::<Self::Error>::new(

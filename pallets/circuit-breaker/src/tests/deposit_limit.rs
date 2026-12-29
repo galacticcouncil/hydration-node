@@ -1,6 +1,7 @@
 use crate::tests::mock::*;
 use crate::*;
 use frame_support::{assert_err, assert_noop, assert_ok};
+use orml_traits::currency::OnDeposit;
 use orml_traits::{MultiCurrency, NamedMultiReservableCurrency};
 use test_utils::assert_balance;
 pub const ASSET_ID: u32 = 10000;
@@ -246,6 +247,121 @@ fn can_mint_should_match_deposit_outcome_within_period() {
 			assert_balance!(ALICE, ASSET_ID, 100);
 			let state = AssetLockdownState::<Test>::get(ASSET_ID).unwrap();
 			assert_eq!(state, LockdownStatus::Locked(15));
+		});
+}
+
+#[test]
+fn non_issuance_deposit_fuse_should_lock_excess_when_split_deposits_cross_limit() {
+	ExtBuilder::default()
+		.add_endowed_accounts((ALICE, ASSET_ID, 110))
+		.with_deposit_period(10)
+		.with_asset_limit(ASSET_ID, 100)
+		.build()
+		.execute_with(|| {
+			System::set_block_number(2);
+			assert_ok!(crate::fuses::issuance::NonIssuanceDepositFuse::<Test>::on_deposit(
+				ASSET_ID, &ALICE, 60
+			));
+			assert_eq!(NonIssuanceDepositAmount::<Test>::get(ASSET_ID), 60);
+
+			System::set_block_number(5);
+			assert_ok!(crate::fuses::issuance::NonIssuanceDepositFuse::<Test>::on_deposit(
+				ASSET_ID, &ALICE, 50
+			));
+
+			assert_balance!(ALICE, ASSET_ID, 100);
+			assert_eq!(
+				Currencies::reserved_balance_named(&NamedReserveId::get(), ASSET_ID, &ALICE),
+				10
+			);
+			assert_eq!(
+				AssetLockdownState::<Test>::get(ASSET_ID),
+				Some(LockdownStatus::Locked(15))
+			);
+			assert_eq!(NonIssuanceDepositAmount::<Test>::get(ASSET_ID), 0);
+		});
+}
+
+#[test]
+fn non_issuance_deposit_fuse_should_lock_full_amount_when_lockdown_is_active() {
+	ExtBuilder::default()
+		.add_endowed_accounts((ALICE, ASSET_ID, 151))
+		.with_deposit_period(10)
+		.with_asset_limit(ASSET_ID, 100)
+		.build()
+		.execute_with(|| {
+			System::set_block_number(2);
+			assert_ok!(crate::fuses::issuance::NonIssuanceDepositFuse::<Test>::on_deposit(
+				ASSET_ID, &ALICE, 101
+			));
+
+			System::set_block_number(5);
+			assert_ok!(crate::fuses::issuance::NonIssuanceDepositFuse::<Test>::on_deposit(
+				ASSET_ID, &ALICE, 50
+			));
+
+			assert_balance!(ALICE, ASSET_ID, 100);
+			assert_eq!(
+				Currencies::reserved_balance_named(&NamedReserveId::get(), ASSET_ID, &ALICE),
+				51
+			);
+			assert_eq!(
+				AssetLockdownState::<Test>::get(ASSET_ID),
+				Some(LockdownStatus::Locked(12))
+			);
+		});
+}
+
+#[test]
+fn non_issuance_deposit_fuse_should_start_new_budget_when_period_expires() {
+	ExtBuilder::default()
+		.add_endowed_accounts((ALICE, ASSET_ID, 180))
+		.with_deposit_period(10)
+		.with_asset_limit(ASSET_ID, 100)
+		.build()
+		.execute_with(|| {
+			System::set_block_number(2);
+			assert_ok!(crate::fuses::issuance::NonIssuanceDepositFuse::<Test>::on_deposit(
+				ASSET_ID, &ALICE, 90
+			));
+
+			System::set_block_number(13);
+			assert_ok!(crate::fuses::issuance::NonIssuanceDepositFuse::<Test>::on_deposit(
+				ASSET_ID, &ALICE, 90
+			));
+
+			assert_balance!(ALICE, ASSET_ID, 180);
+			assert_eq!(
+				Currencies::reserved_balance_named(&NamedReserveId::get(), ASSET_ID, &ALICE),
+				0
+			);
+			assert_eq!(NonIssuanceDepositAmount::<Test>::get(ASSET_ID), 90);
+			assert_eq!(
+				AssetLockdownState::<Test>::get(ASSET_ID),
+				Some(LockdownStatus::Unlocked((13, 180)))
+			);
+		});
+}
+
+#[test]
+fn can_mint_should_include_non_issuance_deposits_when_period_is_active() {
+	ExtBuilder::default()
+		.add_endowed_accounts((ALICE, ASSET_ID, 100))
+		.with_deposit_period(10)
+		.with_asset_limit(ASSET_ID, 100)
+		.build()
+		.execute_with(|| {
+			System::set_block_number(2);
+			assert_ok!(crate::fuses::issuance::NonIssuanceDepositFuse::<Test>::on_deposit(
+				ASSET_ID, &ALICE, 60
+			));
+
+			assert!(!crate::fuses::issuance::IssuanceIncreaseFuse::<Test>::can_mint(
+				ASSET_ID, 50
+			));
+			assert!(crate::fuses::issuance::IssuanceIncreaseFuse::<Test>::can_mint(
+				ASSET_ID, 40
+			));
 		});
 }
 
