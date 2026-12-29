@@ -239,6 +239,7 @@ impl pallet_evm::Config for Runtime {
 			FeeCurrencyOverrideOrDefault, // Get account's fee payment asset
 			FungibleCurrencies<Runtime>,  // Account balance inspector
 		>,
+		FeeCurrencyOverrideOrDefault, // Get account's fee payment asset
 	>;
 	type OnChargeTransaction = evm_fee::TransferEvmFees<
 		evm_fee::DepositEvmFeeToTreasury,
