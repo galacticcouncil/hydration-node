@@ -284,7 +284,7 @@ fn resume_xcm_should_fail_when_origin_is_emergency_member() {
 }
 
 #[test]
-fn set_fee_receiver_should_store_receiver_for_that_stream_when_origin_is_root() {
+fn set_fee_receiver_should_store_receiver_for_that_stream_when_origin_is_authority() {
 	ExtBuilder.build().execute_with(|| {
 		assert_ok!(Parameters::<Test>::set_fee_receiver(
 			RuntimeOrigin::root(),
@@ -324,7 +324,7 @@ fn set_fee_receiver_should_clear_receiver_when_none_is_given() {
 }
 
 #[test]
-fn set_fee_receiver_should_fail_when_origin_is_not_root() {
+fn set_fee_receiver_should_fail_when_origin_is_not_authority() {
 	ExtBuilder.build().execute_with(|| {
 		assert_noop!(
 			Parameters::<Test>::set_fee_receiver(RuntimeOrigin::signed(BOB), FeeStream::Transaction, Some(BOB)),

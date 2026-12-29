@@ -388,7 +388,7 @@ pub mod pallet {
 		/// Who controls the account is not checked: fees paid to an account that nobody controls are lost.
 		///
 		/// Parameters:
-		/// - `origin`: Must be Root
+		/// - `origin`: Must be `T::AuthorityOrigin`
 		/// - `stream`: The fee stream to point at `receiver`
 		/// - `receiver`: The account to pay, or `None` for the runtime's own receiver
 		///
@@ -401,7 +401,7 @@ pub mod pallet {
 			stream: FeeStream,
 			receiver: Option<T::AccountId>,
 		) -> DispatchResult {
-			frame_system::ensure_root(origin)?;
+			T::AuthorityOrigin::ensure_origin(origin)?;
 			if let Some(account) = &receiver {
 				ensure!(
 					T::NativeCurrency::balance(account) >= T::NativeCurrency::minimum_balance(),

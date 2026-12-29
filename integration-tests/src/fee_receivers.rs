@@ -165,12 +165,33 @@ fn evm_fee_should_go_to_receiver_when_receiver_is_set() {
 }
 
 #[test]
-fn set_fee_receiver_should_fail_when_origin_is_general_admin() {
+fn set_fee_receiver_should_store_receiver_when_origin_is_general_admin() {
+	TestNet::reset();
+	Hydra::execute_with(|| {
+		assert_ok!(Currencies::update_balance(
+			RuntimeOrigin::root(),
+			receiver(),
+			HDX,
+			UNITS as i128
+		));
+
+		assert_ok!(Parameters::set_fee_receiver(
+			hydradx_runtime::governance::origins::Origin::GeneralAdmin.into(),
+			FeeStream::Transaction,
+			Some(receiver())
+		));
+
+		assert_eq!(Parameters::fee_receiver(FeeStream::Transaction), Some(receiver()));
+	});
+}
+
+#[test]
+fn set_fee_receiver_should_fail_when_origin_is_signed_account() {
 	TestNet::reset();
 	Hydra::execute_with(|| {
 		assert_noop!(
 			Parameters::set_fee_receiver(
-				hydradx_runtime::governance::origins::Origin::GeneralAdmin.into(),
+				RuntimeOrigin::signed(ALICE.into()),
 				FeeStream::Transaction,
 				Some(receiver())
 			),
