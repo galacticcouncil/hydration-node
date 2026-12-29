@@ -26,7 +26,7 @@
 //                  $$$
 
 use crate as parameters;
-use frame_support::{parameter_types, traits::Everything, PalletId};
+use frame_support::{derive_impl, parameter_types, traits::Everything, PalletId};
 use frame_system as system;
 use sp_core::H256;
 use sp_runtime::{
@@ -60,8 +60,34 @@ frame_support::construct_runtime!(
 	 {
 		 System: frame_system,
 		 Parameters: parameters,
+		 Balances: pallet_balances,
 	 }
 );
+
+thread_local! {
+	pub static DUST_WHITELIST: RefCell<Vec<AccountId>> = const { RefCell::new(Vec::new()) };
+}
+
+pub struct DustWhitelist;
+impl hydradx_traits::pools::DustRemovalAccountWhitelist<AccountId> for DustWhitelist {
+	type Error = sp_runtime::DispatchError;
+
+	fn add_account(account: &AccountId) -> Result<(), Self::Error> {
+		DUST_WHITELIST.with(|v| v.borrow_mut().push(*account));
+		Ok(())
+	}
+
+	fn remove_account(_account: &AccountId) -> Result<(), Self::Error> {
+		Ok(())
+	}
+}
+
+#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+impl pallet_balances::Config for Test {
+	type Balance = Balance;
+	type ExistentialDeposit = frame_support::traits::ConstU128<ONE>;
+	type AccountStore = System;
+}
 
 thread_local! {
 	pub static REGISTERED_ASSETS: RefCell<HashMap<AssetId, u32>> = RefCell::new(HashMap::default());
@@ -87,6 +113,8 @@ impl parameters::Config for Test {
 		frame_system::EnsureRoot<AccountId>,
 		frame_system::EnsureSignedBy<frame_support::traits::IsInVec<TechCommitteeMembers>, AccountId>,
 	>;
+	type DustWhitelist = DustWhitelist;
+	type NativeCurrency = Balances;
 }
 
 parameter_types! {
@@ -113,7 +141,7 @@ impl system::Config for Test {
 	type DbWeight = ();
 	type Version = ();
 	type PalletInfo = PalletInfo;
-	type AccountData = ();
+	type AccountData = pallet_balances::AccountData<Balance>;
 	type OnNewAccount = ();
 	type OnKilledAccount = ();
 	type SystemWeightInfo = ();
@@ -133,7 +161,14 @@ pub struct ExtBuilder;
 
 impl ExtBuilder {
 	pub fn build(self) -> sp_io::TestExternalities {
-		let t = frame_system::GenesisConfig::<Test>::default().build_storage().unwrap();
+		DUST_WHITELIST.with(|v| v.borrow_mut().clear());
+		let mut t = frame_system::GenesisConfig::<Test>::default().build_storage().unwrap();
+		pallet_balances::GenesisConfig::<Test> {
+			balances: vec![(BOB, ONE)],
+			..Default::default()
+		}
+		.assimilate_storage(&mut t)
+		.unwrap();
 		let mut r: sp_io::TestExternalities = t.into();
 
 		r.execute_with(|| {

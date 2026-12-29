@@ -689,3 +689,84 @@ fn simulate_buy_should_match_pallet_when_raised_out_level_makes_cap_bind() {
 		assert_eq!((amount_out, capped.1), (139_393_979_689_252_183, 22_548_641_156_745));
 	});
 }
+
+fn set_protocol_fee_receiver() {
+	let receiver: AccountId = [0x77; 32].into();
+	assert_ok!(Currencies::deposit(HDX, &receiver, 1_000_000_000_000));
+	assert_ok!(hydradx_runtime::Parameters::set_fee_receiver(
+		RuntimeOrigin::root(),
+		pallet_parameters::FeeStream::OmnipoolProtocol,
+		Some(receiver)
+	));
+}
+
+fn hdx_hub_reserve() -> Balance {
+	Omnipool::load_asset_state(HDX).unwrap().hub_reserve
+}
+
+#[test]
+fn simulate_sell_should_match_pallet_hdx_hub_reserve_when_no_protocol_fee_receiver_is_set() {
+	TestNet::reset();
+	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
+		endow(VDOT, VDOT_AMOUNT);
+		let state = Sim::snapshot();
+		let before = hdx_hub_reserve();
+
+		let (next, _) =
+			<Sim as AmmSimulator>::simulate_sell(VDOT, BNC, VDOT_AMOUNT, 0, &state).expect("sell should simulate");
+		assert_ok!(Omnipool::sell(
+			RuntimeOrigin::signed(ALICE.into()),
+			VDOT,
+			BNC,
+			VDOT_AMOUNT,
+			0
+		));
+
+		assert!(!state.protocol_fee_consumed);
+		assert_eq!(hdx_hub_reserve() - before, PROTOCOL_FEE_OF_VDOT_SELL);
+		assert_eq!(next.assets[&HDX].hub_reserve, hdx_hub_reserve());
+	});
+}
+
+const PROTOCOL_FEE_OF_VDOT_SELL: Balance = 7_030_568_290_804;
+
+#[test]
+fn simulate_sell_should_match_pallet_hdx_hub_reserve_when_protocol_fee_receiver_is_set() {
+	TestNet::reset();
+	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
+		set_protocol_fee_receiver();
+		endow(VDOT, VDOT_AMOUNT);
+		let state = Sim::snapshot();
+		let before = hdx_hub_reserve();
+
+		let (next, _) =
+			<Sim as AmmSimulator>::simulate_sell(VDOT, BNC, VDOT_AMOUNT, 0, &state).expect("sell should simulate");
+		assert_ok!(Omnipool::sell(
+			RuntimeOrigin::signed(ALICE.into()),
+			VDOT,
+			BNC,
+			VDOT_AMOUNT,
+			0
+		));
+
+		assert!(state.protocol_fee_consumed);
+		assert_eq!(hdx_hub_reserve(), before);
+		assert_eq!(next.assets[&HDX].hub_reserve, before);
+	});
+}
+
+#[test]
+fn fill_protocol_fee_consumed_should_match_snapshot_flag_when_read_from_raw_storage() {
+	TestNet::reset();
+	crate::driver::HydrationTestDriver::with_snapshot(PATH_TO_SNAPSHOT).execute(|| {
+		let mut decoded = Sim::snapshot();
+		decoded.fill_protocol_fee_consumed::<Runtime>(frame_support::storage::unhashed::get_raw);
+		assert!(!decoded.protocol_fee_consumed);
+
+		set_protocol_fee_receiver();
+		decoded.fill_protocol_fee_consumed::<Runtime>(frame_support::storage::unhashed::get_raw);
+
+		assert!(decoded.protocol_fee_consumed);
+		assert!(Sim::snapshot().protocol_fee_consumed);
+	});
+}

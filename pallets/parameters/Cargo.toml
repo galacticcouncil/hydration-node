@@ -1,6 +1,6 @@
 [package]
 name = "pallet-parameters"
-version = "1.6.0"
+version = "1.7.0"
 authors = ['GalacticCouncil']
 edition = "2021"
 license = "Apache-2.0"
@@ -19,12 +19,16 @@ sp-runtime = { workspace = true }
 sp-std = { workspace = true }
 sp-core = { workspace = true }
 
+# HydraDX
+hydradx-traits = { workspace = true }
+
 # FRAME
 frame-support = { workspace = true }
 frame-system = { workspace = true }
 
 [dev-dependencies]
 sp-io = { workspace = true }
+pallet-balances = { workspace = true, features = ["std"] }
 
 [features]
 default = ['std']
@@ -32,6 +36,7 @@ std = [
     'codec/std',
     'frame-support/std',
     'frame-system/std',
+    'hydradx-traits/std',
     'scale-info/std',
     'sp-runtime/std',
     'sp-core/std',

@@ -295,7 +295,7 @@ impl<Origin, NativeAsset, Lrna, Runtime, MC, ProtocolFeeRecipient> OmnipoolHooks
 where
 	Lrna: Get<AssetId>,
 	NativeAsset: Get<AssetId>,
-	ProtocolFeeRecipient: Get<AccountId>,
+	ProtocolFeeRecipient: Get<Option<AccountId>>,
 	Runtime: pallet_ema_oracle::Config
 		+ pallet_circuit_breaker::Config
 		+ frame_system::Config<RuntimeOrigin = Origin, AccountId = sp_runtime::AccountId32>
@@ -460,16 +460,21 @@ where
 		fee_account: AccountId,
 		amount: Balance,
 	) -> Result<Option<(Balance, AccountId)>, Self::Error> {
-		//TODO: here in future, we will change this to buyback HDX with the lrna amount
-		// for now, simply transfer the amount to treasury
-		MC::transfer(
-			Lrna::get(),
-			&fee_account,
-			&ProtocolFeeRecipient::get(),
-			amount,
-			ExistenceRequirement::AllowDeath,
-		)?;
-		Ok(Some((amount, ProtocolFeeRecipient::get())))
+		let Some(recipient) = ProtocolFeeRecipient::get() else {
+			return Ok(None);
+		};
+		// A trade must not fail because the recipient cannot take the fee: the omnipool keeps it then.
+		let sent = frame_support::storage::with_storage_layer(|| {
+			MC::transfer(
+				Lrna::get(),
+				&fee_account,
+				&recipient,
+				amount,
+				ExistenceRequirement::AllowDeath,
+			)
+		})
+		.is_ok();
+		Ok(sent.then_some((amount, recipient)))
 	}
 }
 

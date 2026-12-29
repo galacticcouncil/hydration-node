@@ -245,9 +245,24 @@ impl pallet_currencies::Config for Test {
 	type WeightInfo = ();
 }
 
+pub struct NoDustWhitelist;
+impl hydradx_traits::pools::DustRemovalAccountWhitelist<AccountId> for NoDustWhitelist {
+	type Error = sp_runtime::DispatchError;
+
+	fn add_account(_account: &AccountId) -> Result<(), Self::Error> {
+		Ok(())
+	}
+
+	fn remove_account(_account: &AccountId) -> Result<(), Self::Error> {
+		Ok(())
+	}
+}
+
 impl pallet_parameters::Config for Test {
 	type AuthorityOrigin = frame_system::EnsureRoot<AccountId>;
 	type EmergencyOrigin = frame_system::EnsureRoot<AccountId>;
+	type DustWhitelist = NoDustWhitelist;
+	type NativeCurrency = Balances;
 }
 
 pub struct ExtBuilder {

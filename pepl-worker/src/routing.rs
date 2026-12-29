@@ -69,7 +69,9 @@ where
 
 /// Fills what the snapshot does not ship. A value `read_storage` cannot return counts as unset.
 pub fn fill_from_storage(state: &mut LiquidityState, read_storage: impl Fn(&[u8]) -> Option<Vec<u8>>) {
-	std::sync::Arc::make_mut(&mut state.0).fill_slip_fee_levels::<hydradx_runtime::Runtime>(&read_storage);
+	let omnipool = std::sync::Arc::make_mut(&mut state.0);
+	omnipool.fill_slip_fee_levels::<hydradx_runtime::Runtime>(&read_storage);
+	omnipool.fill_protocol_fee_consumed::<hydradx_runtime::Runtime>(&read_storage);
 	std::sync::Arc::make_mut(&mut state.1).fill_asset_tradability::<hydradx_runtime::Runtime>(&read_storage);
 }
 
