@@ -1,6 +1,6 @@
 [package]
 name = "pallet-circuit-breaker"
-version = "1.8.0"
+version = "1.8.1"
 authors = ["GalacticCouncil <hydradx@galacticcouncil.io>"]
 edition = "2021"
 license = "Apache-2.0"
@@ -51,6 +51,7 @@ std = [
     "serde/std",
     "scale-info/std",
     "pallet-balances/std",
+    "pallet-currencies/std",
     "pallet-timestamp/std",
     "orml-tokens/std",
     "sp-runtime/std",

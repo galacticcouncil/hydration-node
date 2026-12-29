@@ -55,7 +55,7 @@ use frame_system::{ensure_root, ensure_signed, pallet_prelude::*};
 use hydradx_traits::{evm::nested_evm, AssetKind, BoundErc20};
 use orml_traits::{
 	arithmetic::{Signed, SimpleArithmetic},
-	currency::{OnTransfer, TransferAll},
+	currency::{OnDeposit, OnTransfer, TransferAll},
 	BalanceStatus, BasicCurrency, BasicCurrencyExtended, BasicLockableCurrency, BasicReservableCurrency, GetByKey,
 	Handler, LockIdentifier, MultiCurrency, MultiCurrencyExtended, MultiLockableCurrency, MultiReservableCurrency,
 	NamedBasicReservableCurrency, NamedMultiReservableCurrency,
@@ -111,6 +111,9 @@ pub mod module {
 		type Erc20Currency: MultiCurrency<Self::AccountId, CurrencyId = EvmAddress, Balance = BalanceOf<Self>>;
 
 		type BoundErc20: BoundErc20<AssetId = CurrencyIdOf<Self>>;
+
+		/// Handler for deposits of contract-bound assets whose total issuance does not change.
+		type BoundErc20DepositHandler: OnDeposit<Self::AccountId, CurrencyIdOf<Self>, BalanceOf<Self>>;
 
 		#[pallet::constant]
 		type ReserveAccount: Get<Self::AccountId>;
@@ -395,11 +398,24 @@ impl<T: Config> MultiCurrency<T::AccountId> for Pallet<T> {
 		}
 		if currency_id == T::GetNativeCurrencyId::get() {
 			T::NativeCurrency::deposit(who, amount)?;
+		} else if let Some(contract) = T::BoundErc20::contract_address(currency_id) {
+			return with_transaction_result(|| {
+				T::Erc20Currency::deposit(contract, who, amount)?;
+				T::BoundErc20DepositHandler::on_deposit(currency_id, who, amount)?;
+				<T::EgressHandler as AssetWithdrawHandler<
+					T::AccountId,
+					CurrencyIdOf<T>,
+					BalanceOf<T>,
+				>>::OnDeposit::handle(&(currency_id, amount, Some(who.clone())))?;
+				Self::deposit_event(Event::Deposited {
+					currency_id,
+					who: who.clone(),
+					amount,
+				});
+				Ok(())
+			});
 		} else {
-			match T::BoundErc20::contract_address(currency_id) {
-				Some(contract) => T::Erc20Currency::deposit(contract, who, amount)?,
-				None => T::MultiCurrency::deposit(currency_id, who, amount)?,
-			}
+			T::MultiCurrency::deposit(currency_id, who, amount)?;
 		}
 
 		<T::EgressHandler as AssetWithdrawHandler<T::AccountId, CurrencyIdOf<T>, BalanceOf<T>>>::OnDeposit::handle(&(

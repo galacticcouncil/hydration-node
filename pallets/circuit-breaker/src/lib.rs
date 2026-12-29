@@ -25,6 +25,7 @@ use frame_support::weights::Weight;
 use frame_support::{dispatch::Pays, ensure, pallet_prelude::DispatchResult, traits::Get};
 use frame_system::ensure_signed_or_root;
 use frame_system::pallet_prelude::{BlockNumberFor, OriginFor};
+use hydradx_traits::evm::nested_evm;
 use orml_traits::Handler;
 use orml_traits::{GetByKey, Happened};
 use scale_info::TypeInfo;
@@ -312,6 +313,11 @@ pub mod pallet {
 	#[pallet::getter(fn asset_lockdown_state)]
 	pub type AssetLockdownState<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::AssetId, LockdownStatus<BlockNumberFor<T>, T::Balance>, OptionQuery>;
+
+	/// Deposits in the current limit period that do not change an asset's total issuance.
+	#[pallet::storage]
+	#[pallet::getter(fn non_issuance_deposit_amount)]
+	pub type NonIssuanceDepositAmount<T: Config> = StorageMap<_, Blake2_128Concat, T::AssetId, T::Balance, ValueQuery>;
 
 	/// Default maximum remove liquidity limit per block
 	#[pallet::type_value]
@@ -617,7 +623,10 @@ pub mod pallet {
 		///
 		/// Emits `DepositReleased` event when successful.
 		#[pallet::call_index(5)]
-		#[pallet::weight(<T as Config>::WeightInfo::release_deposit())]
+		#[pallet::weight(
+			Pallet::<T>::release_deposit_weight(*asset_id)
+				.saturating_add(T::DepositLimiter::max_release_call_weight(*asset_id))
+		)]
 		pub fn release_deposit(
 			origin: OriginFor<T>,
 			who: T::AccountId,
@@ -637,13 +646,19 @@ pub mod pallet {
 				}
 			}
 
-			<T::DepositLimiter as AssetDepositLimiter<T::AccountId, T::AssetId, T::Balance>>::OnDepositRelease::handle(
-				&(asset_id, who.clone()),
-			)?;
+			let proof_budget = T::DepositLimiter::max_release_call_weight(asset_id).proof_size();
+			let (result, nested) = nested_evm::meter(None, Some(proof_budget), || {
+				<T::DepositLimiter as AssetDepositLimiter<T::AccountId, T::AssetId, T::Balance>>::OnDepositRelease::handle(
+					&(asset_id, who.clone()),
+				)
+			});
+			// a failed release pays the declared upper bound
+			result?;
 
 			Self::deposit_event(Event::DepositReleased { who, asset_id });
 
-			Ok(Pays::No.into())
+			let actual_weight = Self::release_deposit_weight(asset_id).saturating_add(nested.weight);
+			Ok((Some(actual_weight), Pays::No).into())
 		}
 
 		/// Set the global withdraw limit (reference currency units)
@@ -1069,9 +1084,16 @@ impl<T: Config> Pallet<T> {
 		}
 	}
 
+	/// Weight of `release_deposit` without the contract calls, which are metered.
+	fn release_deposit_weight(asset_id: T::AssetId) -> Weight {
+		<T as Config>::WeightInfo::release_deposit()
+			.saturating_add(T::DepositLimiter::release_bookkeeping_weight(asset_id))
+	}
+
 	pub(crate) fn do_reset_deposit_limits(asset_id: T::AssetId, extra_amount: T::Balance) -> DispatchResult {
 		let asset_issuance =
 			<T::DepositLimiter as AssetDepositLimiter<T::AccountId, T::AssetId, T::Balance>>::Issuance::get(&asset_id);
+		NonIssuanceDepositAmount::<T>::remove(asset_id);
 
 		AssetLockdownState::<T>::insert(
 			asset_id,
@@ -1085,6 +1107,7 @@ impl<T: Config> Pallet<T> {
 	}
 
 	pub(crate) fn do_lockdown_asset(asset_id: T::AssetId, until: BlockNumberFor<T>) -> DispatchResult {
+		NonIssuanceDepositAmount::<T>::remove(asset_id);
 		AssetLockdownState::<T>::insert(asset_id, LockdownStatus::Locked(until));
 		<T::DepositLimiter as AssetDepositLimiter<T::AccountId, T::AssetId, T::Balance>>::OnLimitReached::happened(
 			&(asset_id),
