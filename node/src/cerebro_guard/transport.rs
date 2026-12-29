@@ -2,9 +2,11 @@
 //! the builder's overlay, runtime calls in a rolled-back nested transaction) and the client at an
 //! imported block.
 
-use super::events::{RawRead, RawStorage};
+use super::events::{block_records, RawRead, RawStorage, EVENTS_KEY};
+use crate::synthetic_logs::metadata_events::EventLayout;
 use cerebro_core::BlockHash;
 use cerebro_hydration::balance::call_output;
+use cerebro_hydration::decode::{map_records, Decoded};
 use cerebro_hydration::Transport;
 use fp_rpc::EthereumRuntimeRPCApi;
 use hydradx_runtime::opaque::Block;
@@ -15,6 +17,7 @@ use sp_blockchain::HeaderBackend;
 use sp_core::{H160, H256, U256};
 use sp_storage::StorageKey;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 /// Gas for read-only EVM calls (aToken `balanceOf`, oracle adapter).
 const VIEW_GAS: u64 = 10_000_000;
@@ -124,6 +127,7 @@ where
 /// An imported block, through the client. Used to refresh the shared caches.
 pub struct ClientTransport<'a, C, B> {
 	client: &'a C,
+	layout: Option<Arc<EventLayout>>,
 	_backend: PhantomData<B>,
 }
 
@@ -131,8 +135,14 @@ impl<'a, C, B> ClientTransport<'a, C, B> {
 	pub fn new(client: &'a C) -> Self {
 		Self {
 			client,
+			layout: None,
 			_backend: PhantomData,
 		}
+	}
+
+	pub fn with_layout(mut self, layout: Option<Arc<EventLayout>>) -> Self {
+		self.layout = layout;
+		self
 	}
 }
 
@@ -191,6 +201,13 @@ where
 			.number(H256(at))
 			.map_err(|e| e.to_string())?
 			.ok_or_else(|| "unknown block".into())
+	}
+
+	fn events(&self, at: BlockHash) -> Vec<Decoded> {
+		let raw = self.storage(&EVENTS_KEY, at).ok().flatten().unwrap_or_default();
+		block_records(&raw, self.layout.as_deref())
+			.map(|records| map_records(&records))
+			.unwrap_or_default()
 	}
 }
 
