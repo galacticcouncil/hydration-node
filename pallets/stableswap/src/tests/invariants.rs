@@ -1635,10 +1635,7 @@ proptest! {
 		initial_liquidity in asset_reserve(),
 		added_liquidity in trade_amount(),
 		amplification in some_amplification(),
-		// Local floor 0.015%: round-trip add-then-remove has no buffer at fee = 0, so
-		// any rounding in delta_s/delta_a can flip the share-price inequality. Empirically
-		// 0.015% is the lowest floor that holds at 50k cases (0.0125% still fails).
-		// In prod, we use non-zero fee anyway
+		// Non-zero floor: with pegs, a zero-fee one-asset add or remove can round by dust.
 		trade_fee in (0.00015f64..0.2f64).prop_map(Permill::from_float),
 		peg_b_value in peg_value() // Generate peg for the second asset
 	) {
@@ -1696,6 +1693,8 @@ proptest! {
 				let delta_s = final_shares - initial_shares;
 				let exec_price = FixedU128::from_rational(added_liquidity, delta_s);
 				assert!(share_price_initial <= exec_price);
+
+				let share_price_initial = get_share_price(pool_id, 0);
 
 				let a_initial = Tokens::free_balance(asset_a, &pool_account);
 				assert_ok!(Stableswap::remove_liquidity_one_asset(
