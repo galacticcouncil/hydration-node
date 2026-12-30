@@ -77,6 +77,65 @@ mod account_conversion {
 	use sp_runtime::traits::{Dispatchable, IdentifyAccount};
 
 	#[test]
+	fn binding_should_fail_when_signed_evm_call_has_used_twin_with_zero_nonce() {
+		use codec::Encode;
+		TestNet::reset();
+		Hydra::execute_with(|| {
+			let pair = sp_core::sr25519::Pair::from_seed(&[81u8; 32]);
+			let who: AccountId = sp_runtime::MultiSigner::from(pair.public()).into_account();
+			let address = EVMAccounts::evm_address(&who);
+			let twin = EVMAccounts::truncated_account_id(address);
+			assert_ok!(Currencies::update_balance(
+				RuntimeOrigin::root(),
+				who.clone(),
+				HDX,
+				(1_000 * UNITS) as i128,
+			));
+			assert_ok!(Currencies::update_balance(
+				RuntimeOrigin::root(),
+				twin.clone(),
+				WETH,
+				(100 * UNITS) as i128,
+			));
+			let send = |call: RuntimeCall| {
+				let extra = crate::utils::executive::signed_extra(System::account_nonce(&who), 0);
+				let payload = sp_runtime::generic::SignedPayload::new(call.clone(), extra.clone()).unwrap();
+				let signature = payload.using_encoded(|data| pair.sign(data));
+				let extrinsic =
+					hydradx_runtime::HydraUncheckedExtrinsic::new_signed(call, who.clone(), signature.into(), extra);
+				hydradx_runtime::Executive::apply_extrinsic(extrinsic).unwrap()
+			};
+			let remark = RuntimeCall::System(frame_system::Call::remark_with_event { remark: vec![1] });
+			assert_ok!(send(RuntimeCall::EVM(pallet_evm::Call::call {
+				source: address,
+				target: DISPATCH_ADDR,
+				input: remark.encode(),
+				value: U256::zero(),
+				gas_limit: 1_000_000,
+				max_fee_per_gas: gas_price(),
+				max_priority_fee_per_gas: None,
+				nonce: None,
+				access_list: vec![],
+				authorization_list: vec![],
+			})));
+			assert!(System::events().iter().any(|record| matches!(
+				record.event,
+				hydradx_runtime::RuntimeEvent::EVM(pallet_evm::Event::Executed { .. })
+			)));
+			assert!(pallet_evm_accounts::MarkedEvmAccounts::<Runtime>::contains_key(&twin));
+			assert_eq!(hydradx_runtime::evm::EvmNonceProvider::get_nonce(address), U256::zero());
+			let twin_before = System::account(&twin);
+			assert_eq!(
+				send(RuntimeCall::EVMAccounts(pallet_evm_accounts::Call::bind_evm_address {})),
+				Err(pallet_evm_accounts::Error::<Runtime>::TruncatedAccountAlreadyUsed.into())
+			);
+			assert_eq!(EVMAccounts::account_id(address), twin);
+			assert_eq!(EVMAccounts::bound_account_id(address), None);
+			assert_eq!(System::account(&twin), twin_before);
+		});
+	}
+
+	#[test]
 	fn eth_address_should_convert_to_truncated_address_when_not_bound() {
 		TestNet::reset();
 

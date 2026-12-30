@@ -145,6 +145,59 @@ fn bind_address_should_fail_when_binding_evm_truncated_account() {
 }
 
 #[test]
+fn bind_address_should_fail_when_twin_is_marked_with_zero_nonce() {
+	ExtBuilder::default().build().execute_with(|| {
+		let address = EVMAccounts::evm_address(&ALICE);
+		let twin = EVMAccounts::truncated_account_id(address);
+		EVMAccounts::mark_as_evm_account(&twin);
+		assert!(EvmNonceProviderMock::get_nonce(address).is_zero());
+		assert_noop!(
+			EVMAccounts::bind_evm_address(RuntimeOrigin::signed(ALICE)),
+			Error::<Test>::TruncatedAccountAlreadyUsed
+		);
+	});
+}
+
+#[test]
+fn bind_address_should_succeed_when_unused_twin_has_received_funds() {
+	ExtBuilder::default().build().execute_with(|| {
+		let address = EVMAccounts::evm_address(&ALICE);
+		let twin = EVMAccounts::truncated_account_id(address);
+		assert_ok!(Currencies::deposit(HDX, &twin, ONE));
+		assert!(System::account_exists(&twin));
+		assert!(!MarkedEvmAccounts::<Test>::contains_key(&twin));
+		assert_ok!(EVMAccounts::bind_evm_address(RuntimeOrigin::signed(ALICE)));
+		assert_eq!(EVMAccounts::account_id(address), ALICE);
+	});
+}
+
+#[test]
+fn claim_account_should_fail_when_twin_is_marked_with_zero_nonce() {
+	ExtBuilder::default().build().execute_with(|| {
+		let pair = sp_core::sr25519::Pair::from_seed_slice([1; 64].as_slice()).unwrap();
+		let account = frame_support::sp_runtime::MultiSigner::from(pair.public()).into_account();
+		assert_ok!(Currencies::deposit(DOT, &account, INITIAL_BALANCE));
+		frame_system::Account::<Test>::remove(&account);
+		let address = EVMAccounts::evm_address(&account);
+		EVMAccounts::mark_as_evm_account(&EVMAccounts::truncated_account_id(address));
+		assert!(EvmNonceProviderMock::get_nonce(address).is_zero());
+		let signature = sign_message::<Test>(pair, &account, DOT);
+		let call = Call::claim_account {
+			account: account.clone(),
+			asset_id: DOT,
+			signature: signature.clone(),
+		};
+		assert_storage_noop!({
+			assert!(EVMAccounts::validate_unsigned(TransactionSource::External, &call).is_err());
+		});
+		assert_noop!(
+			EVMAccounts::claim_account(RuntimeOrigin::none(), account, DOT, signature),
+			Error::<Test>::TruncatedAccountAlreadyUsed
+		);
+	});
+}
+
+#[test]
 fn bind_address_should_fail_when_already_bound() {
 	ExtBuilder::default().build().execute_with(|| {
 		assert_ok!(EVMAccounts::bind_evm_address(RuntimeOrigin::signed(ALICE),));

@@ -298,7 +298,10 @@ pub mod pallet {
 		///
 		/// Emits `EvmAccountBound` event when successful.
 		#[pallet::call_index(0)]
-		#[pallet::weight(<T as Config>::WeightInfo::bind_evm_address().saturating_mul(<T as Config>::FeeMultiplier::get() as u64))]
+		#[pallet::weight(<T as Config>::WeightInfo::bind_evm_address()
+			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(frame_support::weights::Weight::from_parts(0, 3_000))
+			.saturating_mul(<T as Config>::FeeMultiplier::get() as u64))]
 		pub fn bind_evm_address(origin: OriginFor<T>) -> DispatchResult {
 			let who = ensure_signed(origin)?;
 
@@ -412,7 +415,9 @@ pub mod pallet {
 		///
 		/// Emits `AccountClaimed` event when successful.
 		#[pallet::call_index(6)]
-		#[pallet::weight(<T as Config>::WeightInfo::claim_account())]
+		#[pallet::weight(<T as Config>::WeightInfo::claim_account()
+			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(frame_support::weights::Weight::from_parts(0, 3_000)))]
 		pub fn claim_account(
 			origin: OriginFor<T>,
 			account: T::AccountId,
@@ -502,6 +507,11 @@ where
 
 		let nonce = T::EvmNonceProvider::get_nonce(*evm_address);
 		ensure!(nonce.is_zero(), Error::<T>::TruncatedAccountAlreadyUsed);
+		// Substrate-signed EVM calls can restore the twin's nonce to zero after use.
+		ensure!(
+			!MarkedEvmAccounts::<T>::contains_key(Self::truncated_account_id(*evm_address)),
+			Error::<T>::TruncatedAccountAlreadyUsed
+		);
 
 		Ok(())
 	}
