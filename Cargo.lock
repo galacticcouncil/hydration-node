@@ -5739,7 +5739,7 @@ dependencies = [
 
 [[package]]
 name = "hydradx"
-version = "15.10.1"
+version = "15.10.2"
 dependencies = [
  "amm-simulator",
  "async-trait",
