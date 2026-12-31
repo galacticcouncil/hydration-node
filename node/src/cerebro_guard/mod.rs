@@ -12,6 +12,7 @@ pub mod rpc;
 pub mod shadow;
 pub mod transport;
 
+use crate::synthetic_logs::metadata_events::EventLayout;
 use cache::{CacheSlot, Caches};
 use cerebro_core::lending::{Action, Deferrals};
 use cerebro_core::model::Trade;
@@ -34,7 +35,7 @@ use lending::{LendCtx, LendingCli, LendingConfig, Lent};
 use sc_basic_authorship::{ExtrinsicGuard, GuardContext, GuardOutcome, GuardSession};
 use sc_block_builder::{BlockBuilder, BlockBuilderApi};
 use shadow::{JsonlWriter, RecordCtx, StageMicros};
-use sp_api::{CallApiAt, ProvideRuntimeApi};
+use sp_api::{CallApiAt, CallApiAtParams, ProvideRuntimeApi};
 use sp_core::H256;
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -401,6 +402,8 @@ pub struct Shared {
 	audit: Option<JsonlWriter>,
 	/// Outside-price rounds and comparisons, kept out of the audit log and its warnings.
 	outside: Option<JsonlWriter>,
+	/// The event layout of the chain's runtime, by its spec version.
+	layout: Mutex<Option<(u32, Option<Arc<EventLayout>>)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -440,7 +443,58 @@ impl Shared {
 			shadow: open("shadow.jsonl"),
 			audit: open("audit.jsonl"),
 			outside: open("outside.jsonl"),
+			layout: Mutex::new(None),
 		}
+	}
+
+	/// How the chain encodes its events at `at`, read from its metadata once per spec version. The
+	/// runtime is built on another SDK than this node, so their event types differ. `None` when the
+	/// metadata cannot be read: events are then decoded with this node's types.
+	fn event_layout<C: CallApiAt<Block>>(&self, client: &C, at: H256, spec: u32) -> Option<Arc<EventLayout>> {
+		let mut slot = lock(&self.layout);
+		if let Some((known, layout)) = &*slot {
+			if *known == spec {
+				return layout.clone();
+			}
+		}
+		let layout = client
+			.call_api_at(CallApiAtParams {
+				at,
+				function: "Metadata_metadata",
+				arguments: Vec::new(),
+				overlayed_changes: &Default::default(),
+				call_context: sp_core::traits::CallContext::Offchain,
+				recorder: &None,
+				extensions: &Default::default(),
+			})
+			.map_err(|e| e.to_string())
+			.and_then(|raw| Vec::<u8>::decode(&mut &raw[..]).map_err(|e| e.to_string()))
+			.and_then(|metadata| EventLayout::new(&metadata).map_err(|e| format!("{e:?}")));
+		match &layout {
+			Ok(layout) => {
+				let foreign: Vec<_> = layout.unrepresentable().into_iter().map(|m| m.name).collect();
+				let level = if foreign.is_empty() {
+					log::Level::Info
+				} else {
+					log::Level::Warn
+				};
+				log::log!(
+					target: LOG_TARGET,
+					level,
+					"events of runtime {spec} are read by its metadata; {} of them this node cannot hold and \
+					 judges as carrying nothing: {}",
+					foreign.len(),
+					foreign.join(", "),
+				);
+			}
+			Err(e) => log::error!(
+				target: LOG_TARGET,
+				"event layout of runtime {spec} cannot be read ({e}); events are decoded with this node's types",
+			),
+		}
+		let layout = layout.ok().map(Arc::new);
+		*slot = Some((spec, layout.clone()));
+		layout
 	}
 
 	/// Ask the outside-price task to fetch now. Never waits.
@@ -587,7 +641,10 @@ impl<C> CerebroGuard<C> {
 
 impl<C: CallApiAt<Block>> CerebroGuard<C> {
 	fn readiness(&self, parent: H256) -> (Readiness, u32) {
-		let version = match self.client.runtime_version_at(parent) {
+		let version = match self
+			.client
+			.runtime_version_at(parent, sp_core::traits::CallContext::Onchain)
+		{
 			Ok(v) => v,
 			Err(e) => return (Readiness::Unsupported(format!("runtime version: {e}")), 0),
 		};
@@ -622,7 +679,12 @@ impl<C: CallApiAt<Block>> CerebroGuard<C> {
 			effective: eff,
 		};
 		self.shared.update_gauges();
-		Session::new(&self.shared, ctx, eff)
+		let layout = self
+			.shared
+			.event_layout(&*self.client, ctx.parent_hash, chain_spec_version);
+		let mut session = Session::new(&self.shared, ctx, eff);
+		session.events = EventsReader::with_layout(layout);
+		session
 	}
 }
 
@@ -1289,7 +1351,13 @@ where
 		}
 	};
 	let observe = |hash: H256, number: u32| {
-		let t = transport::ClientTransport::<C, B>::new(&client);
+		// ponytail: the block that enacts a runtime upgrade is read with the new runtime's layout;
+		// key by the parent's version if that one block ever matters.
+		let layout = client
+			.runtime_version_at(hash, sp_core::traits::CallContext::Onchain)
+			.ok()
+			.and_then(|v| shared.event_layout(&*client, hash, v.spec_version));
+		let t = transport::ClientTransport::<C, B>::new(&client).with_layout(layout);
 		if catch_unwind(AssertUnwindSafe(|| lending::observe_block(&shared, &t, hash, number))).is_err() {
 			log::error!(target: LOG_TARGET, "lending observer panicked at #{number}");
 		}
@@ -1638,6 +1706,17 @@ mod tests {
 		});
 
 		assert!(always_include(&bare(call)));
+	}
+
+	#[test]
+	fn always_include_should_match_liquidation_when_it_comes_from_a_mainnet_block() {
+		// Block 18,618,792, runtime 465.
+		let xt = hex_literal::hex!(
+			"7501054c031b02e051683b5cfac5929c25e84adb26ecf87b3870000000de0000006cbfa5d0e357e991e942a7a9a9b60f7bc9c973c2
+			 0018908c17795800000000000000000004027000000070000000de0000000500000000000000a9191c01"
+		);
+
+		assert!(always_include(&xt));
 	}
 
 	#[test]

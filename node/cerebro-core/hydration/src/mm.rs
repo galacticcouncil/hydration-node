@@ -3,7 +3,7 @@
 //! whole imported block, whoever authored it.
 
 use crate::balance;
-use crate::decode::{self, RawDebtLeg};
+use crate::decode::RawDebtLeg;
 use crate::pricing::Prices;
 use crate::quotes::{QuoteViews, Quotes, Windows};
 use crate::transport::Transport;
@@ -870,13 +870,7 @@ pub fn observe<T: Transport>(
 		);
 	}
 
-	let events_key = [sp_core::twox_128(b"System"), sp_core::twox_128(b"Events")].concat();
-	let events = t
-		.storage(&events_key, at.0)
-		.ok()
-		.flatten()
-		.and_then(|raw| decode::decode_events(&raw).ok())
-		.unwrap_or_default();
+	let events = t.events(at.0);
 	let mut legs = Vec::new();
 	let mut hops = Vec::new();
 	for (_, event, leg) in events {
@@ -1110,6 +1104,7 @@ pub fn brief(f: &Finding) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::decode;
 	use crate::quotes::{Fetched, Receipt};
 	use cerebro_core::lending::{Gain, OutsideQuote};
 	use cerebro_core::BlockHash;

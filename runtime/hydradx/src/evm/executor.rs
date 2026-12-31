@@ -68,7 +68,7 @@ where
 		let metadata = StackSubstateMetadata::new(gas, config);
 		let weight_info =
 			WeightInfo::new_from_weight_limit(Some(nested_weight_limit(proof_limit)), Some(0)).unwrap_or(None);
-		let state = SubstrateStackState::new(&vicinity, metadata, weight_info, None);
+		let state = SubstrateStackState::new(&vicinity, metadata, weight_info, None, None);
 		let account = T::AddressMapping::into_account_id(origin);
 		let nonce = T::AccountProvider::account_nonce(&account.clone().into());
 		let mut executor = StackExecutor::new_with_precompiles(state, config, &precompiles);
@@ -113,6 +113,7 @@ where
 			false, // validate
 			Some(nested_weight_limit(limits.proof_limit)),
 			Some(0), // proof_size_base_cost
+			None,    // state_override
 			evm_config,
 		);
 

@@ -1,10 +1,12 @@
 //! Incremental reader of `System.Events` for the block under construction: per extrinsic it reads
 //! only the records appended since the last committed one, so a full block costs O(n), not O(n²).
 
+use crate::synthetic_logs::metadata_events::EventLayout;
 use cerebro_hydration::decode::{decode_record_stream, Record};
 use codec::{Compact, Decode};
 use frame_system::Phase;
 use sp_storage::well_known_keys::EXTRINSIC_INDEX;
+use std::sync::Arc;
 
 /// `twox128("System") ++ twox128("Events")`.
 pub const EVENTS_KEY: [u8; 32] = hex_literal::hex!("26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7");
@@ -52,18 +54,46 @@ pub struct EventsReader {
 	/// Bookkeeping failed once; decode the whole value for the rest of the proposal.
 	resynced: bool,
 	pub resyncs: u64,
+	/// How the chain encodes its events; without it they are decoded with this node's types.
+	layout: Option<Arc<EventLayout>>,
 }
 
 impl Default for EventsReader {
 	fn default() -> Self {
-		Self {
-			seen: 0,
-			width: 0,
-			unknown: true,
-			resynced: false,
-			resyncs: 0,
-		}
+		Self::with_layout(None)
 	}
+}
+
+/// Records stored back to back. Measured by the chain's own layout when there is one, so a record
+/// this node's types cannot hold costs only itself.
+pub fn records(bytes: &[u8], layout: Option<&EventLayout>) -> Result<Vec<Record>, String> {
+	let Some(layout) = layout else {
+		return decode_record_stream(bytes);
+	};
+	layout
+		.decode_stream(bytes)
+		.map_err(|e| format!("events by chain metadata: {e:?}"))?
+		.into_iter()
+		.map(|record| match record {
+			Ok(record) => Ok(Record::Runtime(record)),
+			Err((name, bytes)) => Phase::decode(&mut &bytes[..])
+				.map(Record::Foreign)
+				.map_err(|e| format!("phase of {name}: {e}")),
+		})
+		.collect()
+}
+
+/// The records of a whole `System.Events` value.
+pub fn block_records(value: &[u8], layout: Option<&EventLayout>) -> Result<Vec<Record>, EventsError> {
+	let (count, width) = prefix(value)?;
+	let records = records(&value[width as usize..], layout).map_err(EventsError::Decode)?;
+	if records.len() != count as usize {
+		return Err(EventsError::Decode(format!(
+			"events prefix says {count} records, value holds {}",
+			records.len()
+		)));
+	}
+	Ok(records)
 }
 
 fn prefix(bytes: &[u8]) -> Result<(u32, u32), EventsError> {
@@ -83,6 +113,17 @@ fn applied_index(raw: Option<Vec<u8>>) -> Result<u32, EventsError> {
 }
 
 impl EventsReader {
+	pub fn with_layout(layout: Option<Arc<EventLayout>>) -> Self {
+		Self {
+			seen: 0,
+			width: 0,
+			unknown: true,
+			resynced: false,
+			resyncs: 0,
+			layout,
+		}
+	}
+
 	/// Read the events of the extrinsic that was just applied.
 	pub fn read<S: RawStorage>(&mut self, s: &S) -> Result<Applied, EventsError> {
 		if self.unknown || self.resynced {
@@ -109,7 +150,7 @@ impl EventsReader {
 				.flatten()
 				.unwrap_or_default();
 		}
-		let Ok(records) = decode_record_stream(&suffix) else {
+		let Ok(records) = records(&suffix, self.layout.as_deref()) else {
 			return Err(self.desync());
 		};
 		if records.is_empty() || records.iter().any(|r| *r.phase() != Phase::ApplyExtrinsic(ext_index)) {
@@ -138,15 +179,8 @@ impl EventsReader {
 		}
 		let ext_index = applied_index(out[0].take())?;
 		let value = out[1].take().unwrap_or_default();
-		let (count, width) = prefix(&value)?;
-		let records = decode_record_stream(&value[width as usize..]).map_err(EventsError::Decode)?;
-		if records.len() != count as usize {
-			return Err(EventsError::Decode(format!(
-				"events prefix says {count} records, value holds {}",
-				records.len()
-			)));
-		}
-		let (records, earlier) = records
+		let (_, width) = prefix(&value)?;
+		let (records, earlier) = block_records(&value, self.layout.as_deref())?
 			.into_iter()
 			.partition(|r| *r.phase() == Phase::ApplyExtrinsic(ext_index));
 		Ok(Applied {
@@ -257,6 +291,64 @@ mod tests {
 		assert_eq!(applied.ext_index, index);
 		reader.commit(applied.mark);
 		applied
+	}
+
+	/// A block whose only extrinsic raised a remark, a vote encoded without the `poll_index` this
+	/// node's SDK added, and another remark.
+	struct VoteBlock;
+
+	impl VoteBlock {
+		fn events() -> Vec<u8> {
+			use frame_support::traits::PalletInfoAccess;
+			let mut vote = Phase::ApplyExtrinsic(0).encode();
+			vote.extend([
+				<hydradx_runtime::ConvictionVoting as PalletInfoAccess>::index() as u8,
+				2,
+			]);
+			vote.extend([7u8; 32]);
+			vote.extend([0u8, 0x81]);
+			vote.extend(1_000u128.encode());
+			vote.extend(Vec::<H256>::new().encode());
+
+			let mut raw = Compact(3u32).encode();
+			raw.extend(record(Phase::ApplyExtrinsic(0), 0).encode());
+			raw.extend(vote);
+			raw.extend(record(Phase::ApplyExtrinsic(0), 1).encode());
+			raw
+		}
+	}
+
+	impl RawStorage for VoteBlock {
+		fn read(&self, reads: Vec<RawRead>) -> Result<Vec<Option<Vec<u8>>>, String> {
+			Ok(reads
+				.into_iter()
+				.map(|(key, offset, _)| {
+					let value = if key == EXTRINSIC_INDEX {
+						1u32.encode()
+					} else {
+						Self::events()
+					};
+					Some(value[(offset as usize).min(value.len())..].to_vec())
+				})
+				.collect())
+		}
+	}
+
+	#[test]
+	fn read_should_keep_the_other_records_when_one_does_not_fit_node_types() {
+		let layout = EventLayout::new(crate::synthetic_logs::metadata_events::TEST_CHAIN_METADATA).expect("layout");
+		let mut reader = EventsReader::with_layout(Some(Arc::new(layout)));
+
+		let applied = reader.read(&VoteBlock).expect("read succeeds");
+
+		assert_eq!(
+			applied.records,
+			vec![
+				Record::Runtime(record(Phase::ApplyExtrinsic(0), 0)),
+				Record::Foreign(Phase::ApplyExtrinsic(0)),
+				Record::Runtime(record(Phase::ApplyExtrinsic(0), 1)),
+			]
+		);
 	}
 
 	fn chain_with_inherents() -> Chain {

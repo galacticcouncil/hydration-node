@@ -270,6 +270,14 @@ pub struct EventLayout {
 	verdict: Verdict,
 }
 
+impl std::fmt::Debug for EventLayout {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("EventLayout")
+			.field("verdict", &self.verdict)
+			.finish_non_exhaustive()
+	}
+}
+
 impl EventLayout {
 	/// `metadata` is a scale-encoded `RuntimeMetadataPrefixed`, as the `Metadata` runtime
 	/// api returns it.
@@ -431,6 +439,22 @@ impl EventLayout {
 			expected,
 			trailing: input.len(),
 		}
+	}
+
+	/// Records stored back to back with no count in front, such as a suffix of
+	/// `System::Events`, kept in order. A record this node cannot hold comes back as its
+	/// `Pallet.Variant` name and its own bytes.
+	#[allow(clippy::type_complexity)]
+	pub fn decode_stream<'a>(&self, mut input: &'a [u8]) -> Result<Vec<Result<NodeRecord, (String, &'a [u8])>>, Fault> {
+		let mut out = Vec::new();
+		while !input.is_empty() {
+			let mut probe = input;
+			self.skip(self.chain.record, &mut probe, 0)?;
+			let (bytes, rest) = input.split_at(input.len() - probe.len());
+			input = rest;
+			out.push(self.transcode_record(bytes).map_err(|_| (self.name_of(bytes), bytes)));
+		}
+		Ok(out)
 	}
 
 	/// One record's bytes, chain layout in, node `EventRecord` out.

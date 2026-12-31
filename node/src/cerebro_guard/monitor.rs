@@ -3,19 +3,20 @@
 //! both through a guard session; what is built is thrown away.
 
 use super::{CerebroGuard, LOG_TARGET};
-use codec::{Decode, Encode};
+use codec::{Compact, Decode, Encode};
 use fp_rpc::EthereumRuntimeRPCApi;
-use frame_support::traits::{GetCallMetadata, IsInherent};
+use frame_support::traits::{GetCallMetadata, IsInherent, PalletInfoAccess};
 use hydradx_runtime::opaque::Block;
 use sc_basic_authorship::{GuardContext, GuardSession};
 use sc_block_builder::{BlockBuilderApi, BlockBuilderBuilder};
 use sc_client_api::BlockBackend;
 use sc_transaction_pool_api::{InPoolTransaction, TransactionPool};
-use sp_api::{CallApiAt, ProvideRuntimeApi};
+use sp_api::{CallApiAt, ProofRecorder, ProvideRuntimeApi};
 use sp_blockchain::HeaderBackend;
 use sp_core::H256;
 use sp_runtime::traits::Header as _;
 use sp_runtime::{Digest, DigestItem, OpaqueExtrinsic};
+use sp_trie::proof_size_extension::ProofSizeExt;
 use std::time::{Duration, Instant};
 
 /// Far more than a proposal has, so that nothing is left unjudged for lack of time.
@@ -29,10 +30,22 @@ fn decoded(xt: &OpaqueExtrinsic) -> Option<hydradx_runtime::HydraUncheckedExtrin
 	Decode::decode(&mut &xt.encode()[..]).ok()
 }
 
+/// The chain's arguments of `set_validation_data` are not this node's when their SDKs differ, so
+/// that inherent is told by its header when it does not decode.
+fn is_inherent(xt: &OpaqueExtrinsic) -> bool {
+	if let Some(ext) = decoded(xt) {
+		return <hydradx_runtime::Runtime as IsInherent<_>>::is_inherent(&ext);
+	}
+	let bytes = xt.encode();
+	let mut input = &bytes[..];
+	let parachain_system = <hydradx_runtime::ParachainSystem as PalletInfoAccess>::index();
+	Compact::<u32>::decode(&mut input).is_ok()
+		&& matches!(input, [version, pallet, 0, ..]
+			if version & 0b1100_0000 == 0 && usize::from(*pallet) == parachain_system)
+}
+
 fn inherent_count(body: &[OpaqueExtrinsic]) -> usize {
-	body.iter()
-		.take_while(|xt| decoded(xt).is_some_and(|ext| <hydradx_runtime::Runtime as IsInherent<_>>::is_inherent(&ext)))
-		.count()
+	body.iter().take_while(|xt| is_inherent(xt)).count()
 }
 
 fn call_name(xt: &OpaqueExtrinsic) -> String {
@@ -85,10 +98,12 @@ where
 	}
 	let number = parent_number.saturating_add(1);
 	let builder = || {
+		let recorder = ProofRecorder::<Block>::default();
 		let mut bb = BlockBuilderBuilder::new(&*guard.client)
 			.on_parent_block(parent)
 			.with_parent_block_number(parent_number)
-			.with_proof_recording(true)
+			.with_proof_recorder(recorder.clone())
+			.with_extra_extensions(ProofSizeExt::new(recorder))
 			.with_inherent_digests(digest.clone())
 			.build()?;
 		for xt in &inherents {
@@ -226,6 +241,16 @@ mod tests {
 		];
 
 		assert_eq!(inherent_count(&body), 0);
+	}
+
+	#[test]
+	fn inherent_count_should_count_validation_data_when_its_arguments_do_not_decode() {
+		let parachain_system = <hydradx_runtime::ParachainSystem as PalletInfoAccess>::index() as u8;
+		let validation_data =
+			OpaqueExtrinsic::from_bytes(&vec![5u8, parachain_system, 0, 0xff, 0xff].encode()).unwrap();
+		let body = vec![timestamp(), validation_data, unsigned_call()];
+
+		assert_eq!(inherent_count(&body), 2);
 	}
 
 	#[test]

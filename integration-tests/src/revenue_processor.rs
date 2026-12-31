@@ -10,7 +10,7 @@ use crate::ice::PATH_TO_SNAPSHOT;
 use crate::polkadot_test_net::{hydradx_run_to_next_block, last_hydra_events, TestNet, ALICE, BOB};
 use crate::utils::contracts::{deploy_contract, deploy_contract_code, get_contract_bytecode};
 use ethabi::{encode, ParamType, Token};
-use fp_rpc::runtime_decl_for_ethereum_runtime_rpc_api::EthereumRuntimeRPCApiV6;
+use fp_rpc::runtime_decl_for_ethereum_runtime_rpc_api::EthereumRuntimeRPCApiV7;
 use frame_support::{assert_ok, BoundedVec};
 use hydradx_runtime::evm::Executor;
 use hydradx_runtime::{Currencies, EVMAccounts, LazyExecutor, Runtime, RuntimeEvent, RuntimeOrigin};

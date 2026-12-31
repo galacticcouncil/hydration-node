@@ -44,13 +44,15 @@ pub fn decode_events(events_raw: &[u8]) -> Result<Vec<Decoded>, String> {
 pub enum Record {
 	Runtime(EventRecord),
 	LegacyDca(frame_system::Phase, ChainEvent),
+	/// An event of the chain that this node's `RuntimeEvent` cannot hold.
+	Foreign(frame_system::Phase),
 }
 
 impl Record {
 	pub fn phase(&self) -> &frame_system::Phase {
 		match self {
 			Record::Runtime(record) => &record.phase,
-			Record::LegacyDca(phase, _) => phase,
+			Record::LegacyDca(phase, _) | Record::Foreign(phase) => phase,
 		}
 	}
 }
@@ -89,6 +91,10 @@ pub fn map_records(records: &[Record]) -> Vec<Decoded> {
 			Record::Runtime(rec) => rec,
 			Record::LegacyDca(phase, event) => {
 				out.push((phase_of(phase), event.clone(), None));
+				continue;
+			}
+			Record::Foreign(phase) => {
+				out.push((phase_of(phase), ChainEvent::Inert, None));
 				continue;
 			}
 		};

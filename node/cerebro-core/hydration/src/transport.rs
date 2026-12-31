@@ -1,6 +1,7 @@
 //! The chain-read seam every reader goes through. `RemoteApi` implements it over JSON-RPC; a node
 //! embedding implements it over its own client or a block under construction.
 
+use crate::decode::{decode_events, Decoded};
 use cerebro_core::BlockHash;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,17 @@ pub trait Transport {
 
 	/// Number of the block whose state `at` names (stableswap amplification is interpolated by it).
 	fn block_number(&self, at: BlockHash) -> Result<u32, String>;
+
+	/// The events of block `at` in order, none when they cannot be read. A node whose event types
+	/// differ from the chain's overrides this.
+	fn events(&self, at: BlockHash) -> Vec<Decoded> {
+		let key = [sp_core::twox_128(b"System"), sp_core::twox_128(b"Events")].concat();
+		self.storage(&key, at)
+			.ok()
+			.flatten()
+			.and_then(|raw| decode_events(&raw).ok())
+			.unwrap_or_default()
+	}
 
 	/// Whether a read result may go into a process-wide cache. A transport that answers some reads
 	/// with placeholders (see [`Prefetch`]) must say no.
