@@ -4,6 +4,7 @@ pub const PATH_TO_SNAPSHOT: &str = "snapshots/ice/mainnet_apr";
 mod cross_pair;
 mod dca;
 mod dca_early;
+mod dry_run;
 mod forward;
 pub(crate) mod harness;
 mod locked_reserve;

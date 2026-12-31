@@ -18,6 +18,7 @@
 pub mod cerebro_guard;
 pub mod chain_spec;
 pub mod cli;
+pub mod ice_dry_run;
 pub mod ice_solver_worker;
 pub mod liquidation_worker;
 pub mod rpc;

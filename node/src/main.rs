@@ -26,6 +26,7 @@ mod service;
 
 mod cli;
 mod command;
+mod ice_dry_run;
 mod ice_solver_worker;
 mod liquidation_worker;
 mod rpc;
