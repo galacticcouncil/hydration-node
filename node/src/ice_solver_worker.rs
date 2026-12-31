@@ -3,41 +3,47 @@
 //! On each new best block it asks the runtime for a side-effect-free
 //! `SolverInput` (valid intents + SCALE-encoded simulator snapshot + ED map +
 //! fee + active `SolverMode`), runs the solver generation the chain selected
-//! natively, and submits the resulting `submit_solution` as a bare unsigned
-//! extrinsic into the local pool. Mirrors the PEPL
+//! natively, dry-runs the resulting `submit_solution`, and submits it as a bare
+//! unsigned extrinsic into the local pool. Mirrors the PEPL
 //! `liquidation_worker`, but the solve is stateless per block, so it uses
 //! `spawn_blocking` + an `AtomicBool` busy-guard (overlapping solves are dropped)
 //! instead of a persistent thread pool.
 
+use crate::ice_dry_run::{select_solution, Holds, SEARCH_BUDGET};
 use amm_simulator::HydrationSimulator;
 use codec::{Decode, Encode};
 use cumulus_primitives_core::BlockT;
 use frame_support::__private::sp_tracing::tracing;
 use futures::StreamExt;
 use hydradx_runtime::{
-	HydraUncheckedExtrinsic, HydrationSimulators, RuntimeCall, SimulatorPriceDenom, SmartRouteFinder, LRNA,
+	HydraUncheckedExtrinsic, HydrationSimulators, OriginCaller, RuntimeCall, RuntimeEvent, SimulatorPriceDenom,
+	SmartRouteFinder, LRNA,
 };
 use hydradx_traits::amm::{SimulatorConfig, SimulatorSet};
 use ice_solver::common::split::Tolerance;
 use ice_solver::{passthrough, v4, IceSolver, SolverOptions, SplitConfig};
+use ice_support::IntentId;
 use pallet_ice_runtime_api::{IceSolverApi, Solution, SolverInput, SolverMode};
 use pallet_omnipool::types::Tradability;
+use pepl_worker::DryRun;
 use primitives::{AssetId, Balance};
 use sc_client_api::{Backend, BlockchainEvents, StorageKey, StorageProvider};
 use sc_network_sync::SyncingService;
 use sc_service::SpawnTaskHandle;
 use sc_transaction_pool_api::TransactionPool;
-use sp_api::{ApiExt, ProvideRuntimeApi};
+use sp_api::{ApiExt, Core, ProvideRuntimeApi};
 use sp_blockchain::HeaderBackend;
 use sp_consensus::SyncOracle;
-use sp_runtime::traits::Header as HeaderT;
+use sp_runtime::traits::{Header as HeaderT, One};
 use sp_runtime::transaction_validity::TransactionSource;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use sp_runtime::TransactionOutcome;
+use std::cell::{LazyCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use xcm_runtime_apis::dry_run::DryRunApi;
 
 const LOG_TARGET: &str = "ice-solver-worker";
 
@@ -58,6 +64,10 @@ pub struct IceSolverWorkerConfig {
 	/// `hsm`, `uniswapv3`. E.g. `route=0,omnipool=100,stableswap=0+2`.
 	#[clap(long, value_parser = Tolerance::parse)]
 	pub ice_solver_tolerance: Option<Tolerance>,
+
+	/// Dry-run every solution and submit only one that executes. Default on.
+	#[clap(long, default_value_t = true, action = clap::ArgAction::Set)]
+	pub ice_solver_dry_run: bool,
 }
 
 impl IceSolverWorkerConfig {
@@ -104,6 +114,7 @@ pub struct StageTimings {
 	pub state_query_ms: u128,
 	pub decode_ms: u128,
 	pub solve_ms: u128,
+	pub dry_run_ms: u128,
 	pub submit_ms: u128,
 	pub total_ms: u128,
 }
@@ -130,84 +141,94 @@ impl Drop for BusyGuard {
 	}
 }
 
+type SimulatorsState = <HydrationSimulators as SimulatorSet>::State;
+
 /// Static dispatch over the solver generation the chain selected — keeps the
 /// mode match to one line per generation.
 fn solve<S: IceSolver<HydrationSimulator<NodeSimulatorConfig>>>(
 	input: SolverInput,
-	state: <HydrationSimulators as SimulatorSet>::State,
+	state: SimulatorsState,
 	options: &SolverOptions,
 ) -> Option<Solution> {
 	let min_outs = input.min_amount_out.into_iter().collect();
 	S::solve_with_options(input.intents, min_outs, state, input.fee, options).ok()
 }
 
-/// Pure transform: `SolverInput` → bare `submit_solution` extrinsic. No client,
-/// stream, or tx-pool — directly unit-testable. Returns the opaque extrinsic plus
-/// the decode and solve durations (ms). `None` when the chain disabled solving,
-/// the snapshot fails to decode, the solve fails, or the solution resolves no
-/// intents.
-///
-/// `built_at` is the block the input state was read at; it is stamped into the
-/// solution so consecutive solutions never share an extrinsic hash.
-pub(crate) fn build_extrinsic(
+/// A decoded `SolverInput`, solvable several times over different subsets of its intents.
+/// The solves must stay on the thread that built it: the EDs live in `ED_TL`.
+struct Prepared {
 	input: SolverInput,
-	built_at: u32,
-	options: &SolverOptions,
-	hub_sells_allowed: bool,
-	read_storage: impl Fn(&[u8]) -> Option<Vec<u8>>,
-) -> Option<(sp_runtime::OpaqueExtrinsic, u128, u128)> {
-	let mode = input.mode;
-	// Before the decode: nothing this block produces can be accepted, so the
-	// snapshot decode and the solve are both pure waste.
-	if matches!(mode, SolverMode::Disabled) {
-		tracing::debug!(target: LOG_TARGET, "solver disabled on chain, skipping solve");
-		return None;
-	}
+	state: SimulatorsState,
+}
 
-	let t_decode = Instant::now();
-	let mut state: <HydrationSimulators as SimulatorSet>::State = match Decode::decode(&mut &input.state[..]) {
-		Ok(state) => state,
-		Err(e) => {
-			// Distinct from a clean empty solution: a decode failure means the node's
-			// snapshot type drifted from the runtime's (binary lags a runtime upgrade).
-			tracing::error!(target: LOG_TARGET, "failed to decode shipped snapshot: {e:?}");
+impl Prepared {
+	/// `None` when the chain disabled solving or the snapshot fails to decode.
+	fn new(
+		mut input: SolverInput,
+		hub_sells_allowed: bool,
+		read_storage: impl Fn(&[u8]) -> Option<Vec<u8>>,
+	) -> Option<Self> {
+		// Before the decode: nothing this block produces can be accepted, so the
+		// snapshot decode and the solve are both pure waste.
+		if matches!(input.mode, SolverMode::Disabled) {
+			tracing::debug!(target: LOG_TARGET, "solver disabled on chain, skipping solve");
 			return None;
 		}
-	};
-	let omnipool = Arc::make_mut(&mut state.0);
-	omnipool.hub_sells_disabled = !hub_sells_allowed;
-	omnipool.fill_slip_fee_levels::<hydradx_runtime::Runtime>(&read_storage);
-	omnipool.fill_protocol_fee_consumed::<hydradx_runtime::Runtime>(&read_storage);
-	Arc::make_mut(&mut state.1).fill_asset_tradability::<hydradx_runtime::Runtime>(&read_storage);
-	// Reseed every solve — blocking-pool threads are reused.
-	ED_TL.with(|m| {
-		let mut m = m.borrow_mut();
-		m.clear();
-		m.extend(input.existential_deposits.iter().copied());
-	});
-	let decode_ms = t_decode.elapsed().as_millis();
 
-	let t_solve = Instant::now();
-	let mut solution = match mode {
-		SolverMode::V4 => solve::<v4::Solver<HydrationSimulator<NodeSimulatorConfig>>>(input, state, options),
-		SolverMode::Passthrough => {
-			solve::<passthrough::Solver<HydrationSimulator<NodeSimulatorConfig>>>(input, state, options)
-		}
-		// Returned above, before the decode.
-		SolverMode::Disabled => None,
-	}?;
-	let solve_ms = t_solve.elapsed().as_millis();
-
-	if solution.resolved_intents.is_empty() {
-		return None;
+		let encoded = std::mem::take(&mut input.state);
+		let mut state: SimulatorsState = match Decode::decode(&mut &encoded[..]) {
+			Ok(state) => state,
+			Err(e) => {
+				// Distinct from a clean empty solution: a decode failure means the node's
+				// snapshot type drifted from the runtime's (binary lags a runtime upgrade).
+				tracing::error!(target: LOG_TARGET, "failed to decode shipped snapshot: {e:?}");
+				return None;
+			}
+		};
+		let omnipool = Arc::make_mut(&mut state.0);
+		omnipool.hub_sells_disabled = !hub_sells_allowed;
+		omnipool.fill_slip_fee_levels::<hydradx_runtime::Runtime>(&read_storage);
+		omnipool.fill_protocol_fee_consumed::<hydradx_runtime::Runtime>(&read_storage);
+		Arc::make_mut(&mut state.1).fill_asset_tradability::<hydradx_runtime::Runtime>(&read_storage);
+		// Reseed every solve — blocking-pool threads are reused.
+		ED_TL.with(|m| {
+			let mut m = m.borrow_mut();
+			m.clear();
+			m.extend(input.existential_deposits.iter().copied());
+		});
+		Some(Self { input, state })
 	}
 
-	solution.built_at = built_at;
+	/// `None` when the solve fails or resolves no intents.
+	///
+	/// `built_at` is the block the input state was read at; it is stamped into the
+	/// solution so consecutive solutions never share an extrinsic hash.
+	fn solve(&self, ids: &BTreeSet<IntentId>, built_at: u32, options: &SolverOptions) -> Option<Solution> {
+		let mut input = self.input.clone();
+		input.intents.retain(|intent| ids.contains(&intent.id));
+		let state = self.state.clone();
+		let mut solution = match input.mode {
+			SolverMode::V4 => solve::<v4::Solver<HydrationSimulator<NodeSimulatorConfig>>>(input, state, options),
+			SolverMode::Passthrough => {
+				solve::<passthrough::Solver<HydrationSimulator<NodeSimulatorConfig>>>(input, state, options)
+			}
+			SolverMode::Disabled => None,
+		}?;
+		if solution.resolved_intents.is_empty() {
+			return None;
+		}
+		solution.built_at = built_at;
+		Some(solution)
+	}
+}
 
-	let call = RuntimeCall::ICE(pallet_ice::Call::submit_solution { solution });
-	let xt = HydraUncheckedExtrinsic::new_bare(call);
-	let opaque = sp_runtime::OpaqueExtrinsic::decode(&mut &xt.encode()[..]).ok()?;
-	Some((opaque, decode_ms, solve_ms))
+fn submit_call(solution: Solution) -> RuntimeCall {
+	RuntimeCall::ICE(pallet_ice::Call::submit_solution { solution })
+}
+
+fn to_extrinsic(solution: Solution) -> Option<sp_runtime::OpaqueExtrinsic> {
+	let xt = HydraUncheckedExtrinsic::new_bare(submit_call(solution));
+	sp_runtime::OpaqueExtrinsic::decode(&mut &xt.encode()[..]).ok()
 }
 
 /// Unset reads as the pallet's default, `SELL`.
@@ -247,7 +268,7 @@ where
 	B: BlockT,
 	C: ProvideRuntimeApi<B> + BlockchainEvents<B> + HeaderBackend<B> + StorageProvider<B, BE> + Send + Sync + 'static,
 	BE: Backend<B> + 'static,
-	C::Api: IceSolverApi<B>,
+	C::Api: Core<B> + IceSolverApi<B> + DryRunApi<B, RuntimeCall, RuntimeEvent, OriginCaller>,
 	P: TransactionPool<Block = B> + 'static,
 	<B as BlockT>::Extrinsic: frame_support::traits::IsType<hydradx_runtime::opaque::UncheckedExtrinsic>,
 	<<B as BlockT>::Header as HeaderT>::Number: sp_runtime::traits::UniqueSaturatedInto<u32>,
@@ -263,9 +284,11 @@ where
 		task_data: Arc<IceSolverTaskData>,
 	) {
 		let options = config.solver_options();
+		let dry_run_enabled = config.ice_solver_dry_run;
+		let holds = Arc::new(Mutex::new(Holds::default()));
 		tracing::info!(
 			target: LOG_TARGET,
-			"starting, route splitting enabled={}, tolerance={:?}",
+			"starting, route splitting enabled={}, tolerance={:?}, dry run enabled={dry_run_enabled}",
 			options.split.max_legs > 1,
 			options.tolerance,
 		);
@@ -301,6 +324,7 @@ where
 			let client = client.clone();
 			let transaction_pool = transaction_pool.clone();
 			let task_data = task_data.clone();
+			let holds = holds.clone();
 			spawner.spawn_blocking("ice-solver-worker-solve", Some(LOG_TARGET), async move {
 				let _guard = guard;
 				let total = Instant::now();
@@ -349,10 +373,65 @@ where
 						.flatten()
 						.map(|data| data.0)
 				};
-				let Some((opaque_tx, decode_ms, solve_ms)) =
-					build_extrinsic(input, block_no, &options, hub_sells_allowed, read_storage)
-				else {
-					tracing::debug!(target: LOG_TARGET, "no solution for block {block_no}");
+				let t_decode = Instant::now();
+				let Some(prepared) = Prepared::new(input, hub_sells_allowed, read_storage) else {
+					return;
+				};
+				let decode_ms = t_decode.elapsed().as_millis();
+
+				let mut solve_time = Duration::ZERO;
+				let mut dry_run_time = Duration::ZERO;
+				let ids: Vec<IntentId> = prepared.input.intents.iter().map(|intent| intent.id).collect();
+				let next_header = <B::Header as HeaderT>::new(
+					*notification.header.number() + One::one(),
+					Default::default(),
+					Default::default(),
+					hash,
+					Default::default(),
+				);
+				// Dropped before the submit await: neither the `ApiRef` nor the lock guard is `Send`.
+				let solution = {
+					// The solution executes in the next block, and dynamic fees depend on the block number.
+					let next_block = LazyCell::new(|| {
+						let api = client.runtime_api();
+						if let Err(e) = api.initialize_block(hash, &next_header) {
+							tracing::warn!(target: LOG_TARGET, "next block not initialized, dry run uses the state of block {block_no}: {e:?}");
+						}
+						api
+					});
+					select_solution(
+						block_no,
+						&ids,
+						&mut holds.lock().unwrap_or_else(PoisonError::into_inner),
+						SEARCH_BUDGET,
+						|ids| {
+							let t = Instant::now();
+							let solution = prepared.solve(ids, block_no, &options);
+							solve_time += t.elapsed();
+							solution
+						},
+						|solution| {
+							if !dry_run_enabled {
+								return DryRun::WouldSucceed;
+							}
+							let t = Instant::now();
+							// Rolled back, or the next dry run would start from the state this one left.
+							let result = next_block.execute_in_transaction(|api| {
+								TransactionOutcome::Rollback(pepl_worker::dry_run_liquidation(
+									api,
+									hash,
+									submit_call(solution.clone()),
+								))
+							});
+							dry_run_time += t.elapsed();
+							result
+						},
+					)
+				};
+				let solve_ms = solve_time.as_millis();
+				let dry_run_ms = dry_run_time.as_millis();
+				let Some(opaque_tx) = solution.and_then(to_extrinsic) else {
+					tracing::debug!(target: LOG_TARGET, "no solution for block {block_no}: solve_ms={solve_ms} dry_run_ms={dry_run_ms}");
 					return;
 				};
 
@@ -366,7 +445,7 @@ where
 				match submit_result {
 					Ok(_) => tracing::info!(
 						target: LOG_TARGET,
-						"submitted solution: block={block_no} intents={intents} state_query_ms={state_query_ms} decode_ms={decode_ms} solve_ms={solve_ms} submit_ms={submit_ms} total_ms={total_ms}"
+						"submitted solution: block={block_no} intents={intents} state_query_ms={state_query_ms} decode_ms={decode_ms} solve_ms={solve_ms} dry_run_ms={dry_run_ms} submit_ms={submit_ms} total_ms={total_ms}"
 					),
 					Err(e) => tracing::error!(target: LOG_TARGET, "submit_one failed at block {block_no}: {e:?}"),
 				}
@@ -376,6 +455,7 @@ where
 					state_query_ms,
 					decode_ms,
 					solve_ms,
+					dry_run_ms,
 					submit_ms,
 					total_ms,
 				};
@@ -455,10 +535,20 @@ mod tests {
 		}
 	}
 
+	fn build_extrinsic(
+		input: SolverInput,
+		built_at: u32,
+		read_storage: impl Fn(&[u8]) -> Option<Vec<u8>>,
+	) -> Option<sp_runtime::OpaqueExtrinsic> {
+		let ids = input.intents.iter().map(|intent| intent.id).collect();
+		let prepared = Prepared::new(input, true, read_storage)?;
+		to_extrinsic(prepared.solve(&ids, built_at, &SolverOptions::default())?)
+	}
+
 	#[test]
 	fn build_extrinsic_should_return_none_when_state_cannot_be_decoded() {
 		let input = input_with(SolverMode::V4, vec![0xff, 0xff, 0xff]);
-		assert!(build_extrinsic(input, 1, &SolverOptions::default(), true, |_| None).is_none());
+		assert!(build_extrinsic(input, 1, |_| None).is_none());
 	}
 
 	#[test]
@@ -466,7 +556,7 @@ mod tests {
 		// Same undecodable state as the test above: reaching the decode at all
 		// would have to log an error, so `None` here proves the mode check runs first.
 		let input = input_with(SolverMode::Disabled, vec![0xff, 0xff, 0xff]);
-		assert!(build_extrinsic(input, 1, &SolverOptions::default(), true, |_| None).is_none());
+		assert!(build_extrinsic(input, 1, |_| None).is_none());
 	}
 
 	fn snapshot_with_assets(assets: &[AssetId]) -> amm_simulator::omnipool::OmnipoolSnapshot {
@@ -553,14 +643,8 @@ mod tests {
 
 	#[test]
 	fn build_extrinsic_should_leave_out_apyusd_sellers_when_storage_disables_the_sell() {
-		let (extrinsic, _, _) = build_extrinsic(
-			apyusd_sell_disabled_input(),
-			17_915_657,
-			&SolverOptions::default(),
-			true,
-			apyusd_tradability,
-		)
-		.expect("a solution is built");
+		let extrinsic =
+			build_extrinsic(apyusd_sell_disabled_input(), 17_915_657, apyusd_tradability).expect("a solution is built");
 
 		assert_eq!(
 			resolved_ids(extrinsic),
@@ -580,17 +664,39 @@ mod tests {
 
 	#[test]
 	fn build_extrinsic_should_still_solve_when_tradability_cannot_be_read() {
-		let (extrinsic, _, _) = build_extrinsic(
-			apyusd_sell_disabled_input(),
-			17_915_657,
-			&SolverOptions::default(),
-			true,
-			|_| None,
-		)
-		.expect("a solution is built");
+		let extrinsic =
+			build_extrinsic(apyusd_sell_disabled_input(), 17_915_657, |_| None).expect("a solution is built");
 
 		let resolved = resolved_ids(extrinsic);
 		assert!(APYUSD_SELLERS.iter().all(|id| resolved.contains(id)));
+	}
+
+	#[test]
+	fn prepared_solve_should_resolve_only_the_requested_intent() {
+		let prepared = Prepared::new(apyusd_sell_disabled_input(), true, |_| None).expect("fixture prepares");
+		let all: BTreeSet<IntentId> = prepared.input.intents.iter().map(|intent| intent.id).collect();
+		let solve = |ids: &BTreeSet<IntentId>| {
+			let solution = prepared
+				.solve(ids, 1, &SolverOptions::default())
+				.expect("a solution is built");
+			solution.resolved_intents.iter().map(|r| r.id).collect::<BTreeSet<_>>()
+		};
+		let one = BTreeSet::from([APYUSD_SELLERS[0]]);
+		assert_eq!(solve(&one), one);
+		assert_eq!(solve(&all).len(), 13);
+	}
+
+	#[test]
+	fn dry_run_should_be_on_when_the_flag_is_absent() {
+		let config = IceSolverWorkerConfig::try_parse_from(["hydradx"]).expect("flags should parse");
+		assert!(config.ice_solver_dry_run);
+	}
+
+	#[test]
+	fn dry_run_should_be_off_when_the_flag_is_false() {
+		let config = IceSolverWorkerConfig::try_parse_from(["hydradx", "--ice-solver-dry-run=false"])
+			.expect("flags should parse");
+		assert!(!config.ice_solver_dry_run);
 	}
 
 	#[test]
